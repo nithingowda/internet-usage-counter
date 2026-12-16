@@ -1,22 +1,38 @@
+import atexit
+import logging
 import os
-import time
+import signal
 import sqlite3
+import sys
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
 from flask import Flask, jsonify, render_template, request
 
 APP = Flask(__name__)
+LOG = logging.getLogger('internet_usage')
+
 DATA_DIR = os.environ.get('DATA_DIR', '/data')
 DB_PATH = os.path.join(DATA_DIR, 'usage.sqlite3')
 POLL_SECONDS = max(1, int(os.environ.get('POLL_SECONDS', '2')))
+# Samples are kept in memory and written in one transaction this often, to
+# reduce SQLite writes on Raspberry Pi SD cards. Live speed is unaffected.
+FLUSH_SECONDS = max(POLL_SECONDS, int(os.environ.get('FLUSH_SECONDS', '30')))
 TZ_NAME = os.environ.get('TZ', 'Asia/Kolkata')
+HOST = os.environ.get('HOST', '0.0.0.0')
+PORT = int(os.environ.get('PORT', '8787'))
+SYS_NET = '/sys/class/net'
+SAMPLE_RETENTION_SECONDS = 7 * 86400
+CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
+USAGE_RANGES = (0, 60, 180, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400)
+MAX_GRAPH_POINTS = 800
+
 LOCK = threading.RLock()
-RATE_RX = 0.0
-RATE_TX = 0.0
-LAST_RATE_TS = None
-ACTIVE_INTERFACE = os.environ.get('INTERFACE', 'eth0')
 DISPLAY_NAME = os.environ.get('DISPLAY_NAME', 'Internet Usage')
 
 DEFAULT_APPEARANCE = {
@@ -26,6 +42,44 @@ DEFAULT_APPEARANCE = {
     'logo_data': '', 'logo_width': '120',
 }
 COLOR_KEYS = {'primary_color', 'accent_color', 'background_color', 'card_color', 'text_color'}
+LOGO_PREFIXES = ('data:image/png;base64,', 'data:image/jpeg;base64,',
+                 'data:image/webp;base64,', 'data:image/svg+xml;base64,')
+
+# Set when an old database still has the unused month_* columns and SQLite is
+# too old to drop them; inserts must then still fill the NOT NULL month_key.
+_LEGACY_MONTH_KEY = False
+
+
+class Meter:
+    """In-memory sampling state for the interface being measured.
+
+    Counter deltas accumulate here and are written to SQLite by flush().
+    last_rx/last_tx are None until the persisted baseline has been loaded;
+    the first sample after that is a "catch-up" sample covering the time
+    the app was stopped (or the interface was not selected).
+    """
+
+    def __init__(self, interface: str):
+        self.interface = interface
+        self.last_rx: Optional[int] = None
+        self.last_tx: Optional[int] = None
+        self.dirty = False
+        self.rate_rx = 0.0
+        self.rate_tx = 0.0
+        self.last_rate_ts: Optional[float] = None
+        self.updated_at: Optional[str] = None
+        self.counter_error: Optional[str] = None
+        self.clear_pending()
+
+    def clear_pending(self):
+        self.pending_rx = 0
+        self.pending_tx = 0
+        self.pending_samples: List[Tuple[float, int, int]] = []
+        self.pending_daily: Dict[str, List[int]] = {}
+        self.pending_monthly: Dict[str, List[int]] = {}
+
+
+METER = Meter(os.environ.get('INTERFACE', 'eth0'))
 
 
 def local_now():
@@ -37,19 +91,24 @@ def local_now():
 
 def available_interfaces():
     try:
-        return sorted(x for x in os.listdir('/sys/class/net') if os.path.isdir(f'/sys/class/net/{x}/statistics'))
-    except Exception:
-        return [ACTIVE_INTERFACE]
+        return sorted(x for x in os.listdir(SYS_NET) if os.path.isdir(os.path.join(SYS_NET, x, 'statistics')))
+    except OSError:
+        return [METER.interface]
 
 
 def read_interface_counters(interface=None):
-    interface = interface or ACTIVE_INTERFACE
-    root = f'/sys/class/net/{interface}/statistics'
+    root = os.path.join(SYS_NET, interface or METER.interface, 'statistics')
     with open(os.path.join(root, 'rx_bytes')) as f:
         rx = int(f.read().strip())
     with open(os.path.join(root, 'tx_bytes')) as f:
         tx = int(f.read().strip())
     return rx, tx
+
+
+def counter_delta(current: int, previous: int) -> int:
+    """Bytes since the previous reading. A lower reading means the kernel
+    counter was reset (reboot, driver reload), so count from zero."""
+    return current - previous if current >= previous else current
 
 
 @contextmanager
@@ -69,119 +128,178 @@ def connect():
         con.close()
 
 
+def upsert_setting(con, key, value):
+    con.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                (key, str(value)))
+
+
 def init_db():
-    global ACTIVE_INTERFACE, DISPLAY_NAME
+    global DISPLAY_NAME, METER, _LEGACY_MONTH_KEY
     os.makedirs(DATA_DIR, exist_ok=True)
     # WAL improves reader/writer concurrency for the dashboard and sampler.
     with sqlite3.connect(DB_PATH, timeout=10) as bootstrap:
         bootstrap.execute('PRAGMA journal_mode=WAL')
         bootstrap.execute('PRAGMA busy_timeout=10000')
     with connect() as con:
-        con.execute('''CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)''')
+        con.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_state (
             interface TEXT PRIMARY KEY, last_rx INTEGER NOT NULL, last_tx INTEGER NOT NULL,
             total_rx INTEGER NOT NULL DEFAULT 0, total_tx INTEGER NOT NULL DEFAULT 0,
             reset_rx INTEGER NOT NULL DEFAULT 0, reset_tx INTEGER NOT NULL DEFAULT 0,
-            month_key TEXT NOT NULL, month_rx INTEGER NOT NULL DEFAULT 0,
-            month_tx INTEGER NOT NULL DEFAULT 0, updated_at TEXT, reset_at TEXT)''')
+            updated_at TEXT, reset_at TEXT)''')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_samples (
             interface TEXT NOT NULL, timestamp REAL NOT NULL,
             rx_bytes INTEGER NOT NULL DEFAULT 0, tx_bytes INTEGER NOT NULL DEFAULT 0)''')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_usage_samples_interface_time ON usage_samples(interface,timestamp)')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_daily (
             interface TEXT NOT NULL, date_key TEXT NOT NULL,
             rx_bytes INTEGER NOT NULL DEFAULT 0, tx_bytes INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(interface,date_key))''')
-        con.execute('CREATE INDEX IF NOT EXISTS idx_usage_samples_interface_time ON usage_samples(interface,timestamp)')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_monthly (
             interface TEXT NOT NULL, month_key TEXT NOT NULL,
             rx_bytes INTEGER NOT NULL DEFAULT 0, tx_bytes INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(interface, month_key))''')
+
         columns = {r['name'] for r in con.execute('PRAGMA table_info(usage_state)').fetchall()}
         if 'reset_at' not in columns:
             con.execute('ALTER TABLE usage_state ADD COLUMN reset_at TEXT')
         con.execute('UPDATE usage_state SET reset_at=COALESCE(reset_at, updated_at, ?)', (local_now().isoformat(),))
+        # Older versions kept unused per-month counters in usage_state;
+        # usage_monthly is the source of truth, so drop them.
+        _LEGACY_MONTH_KEY = False
+        for column in ('month_key', 'month_rx', 'month_tx'):
+            if column in columns:
+                try:
+                    con.execute(f'ALTER TABLE usage_state DROP COLUMN {column}')
+                except sqlite3.OperationalError:
+                    LOG.warning('SQLite %s cannot drop column %s; leaving it in place', sqlite3.sqlite_version, column)
+                    if column == 'month_key':
+                        _LEGACY_MONTH_KEY = True
+
+        default_interface = METER.interface
         # Preserve data from the original single-interface database on upgrade.
-        old = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='state'").fetchone()
-        if old:
+        if con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='state'").fetchone():
             row = con.execute('SELECT * FROM state WHERE id=1').fetchone()
-            if row:
-                con.execute('''INSERT OR IGNORE INTO usage_state
-                    (interface,last_rx,last_tx,total_rx,total_tx,reset_rx,reset_tx,month_key,month_rx,month_tx,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                    (ACTIVE_INTERFACE, row['last_rx'], row['last_tx'], row['total_rx'], row['total_tx'],
-                     row['reset_rx'], row['reset_tx'], row['month_key'], row['month_rx'], row['month_tx'], row['updated_at']))
-            old_months = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='monthly'").fetchone()
-            if old_months:
+            if row and not con.execute('SELECT 1 FROM usage_state WHERE interface=?', (default_interface,)).fetchone():
+                insert_state_row(con, default_interface, row['last_rx'], row['last_tx'], row['updated_at'],
+                                 totals=(row['total_rx'], row['total_tx'], row['reset_rx'], row['reset_tx']))
+            if con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='monthly'").fetchone():
                 for m in con.execute('SELECT * FROM monthly').fetchall():
                     con.execute('INSERT OR IGNORE INTO usage_monthly(interface,month_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)',
-                                (ACTIVE_INTERFACE, m['month_key'], m['rx_bytes'], m['tx_bytes']))
-        for key, value in [('interface', ACTIVE_INTERFACE), ('display_name', DISPLAY_NAME), ('download_counter', 'rx'), ('upload_counter', 'tx'), *DEFAULT_APPEARANCE.items()]:
+                                (default_interface, m['month_key'], m['rx_bytes'], m['tx_bytes']))
+
+        defaults = [('interface', default_interface), ('display_name', DISPLAY_NAME),
+                    ('download_counter', 'rx'), ('upload_counter', 'tx'), *DEFAULT_APPEARANCE.items()]
+        for key, value in defaults:
             con.execute('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)', (key, str(value)))
-        ACTIVE_INTERFACE = con.execute("SELECT value FROM settings WHERE key='interface'").fetchone()['value']
+        interface = con.execute("SELECT value FROM settings WHERE key='interface'").fetchone()['value']
         DISPLAY_NAME = con.execute("SELECT value FROM settings WHERE key='display_name'").fetchone()['value']
-        ensure_interface_state(con, ACTIVE_INTERFACE)
+        ensure_interface_state(con, interface)
+    with LOCK:
+        METER = Meter(interface)
+
+
+def insert_state_row(con, interface, last_rx, last_tx, timestamp, totals=(0, 0, 0, 0)):
+    columns = 'interface,last_rx,last_tx,total_rx,total_tx,reset_rx,reset_tx,updated_at,reset_at'
+    values = [interface, last_rx, last_tx, *totals, timestamp, timestamp]
+    if _LEGACY_MONTH_KEY:
+        columns += ',month_key'
+        values.append(local_now().strftime('%Y-%m'))
+    con.execute(f'INSERT INTO usage_state({columns}) VALUES({",".join("?" * len(values))})', values)
 
 
 def ensure_interface_state(con, interface):
-    row = con.execute('SELECT interface FROM usage_state WHERE interface=?', (interface,)).fetchone()
-    if row is None:
-        try:
-            rx, tx = read_interface_counters(interface)
-        except Exception:
-            rx, tx = 0, 0
-        mk = local_now().strftime('%Y-%m')
-        con.execute('''INSERT INTO usage_state(interface,last_rx,last_tx,month_key,updated_at,reset_at)
-                       VALUES(?,?,?,?,?,?)''', (interface, rx, tx, mk, local_now().isoformat(), local_now().isoformat()))
-        con.execute('INSERT OR IGNORE INTO usage_monthly(interface,month_key) VALUES(?,?)', (interface, mk))
+    if con.execute('SELECT 1 FROM usage_state WHERE interface=?', (interface,)).fetchone():
+        return
+    try:
+        rx, tx = read_interface_counters(interface)
+    except (OSError, ValueError):
+        rx, tx = 0, 0
+    insert_state_row(con, interface, rx, tx, local_now().isoformat())
 
 
 def sample_once():
-    global RATE_RX, RATE_TX, LAST_RATE_TS
-    interface = ACTIVE_INTERFACE
-    try:
-        rx, tx = read_interface_counters(interface)
-    except Exception:
-        return
-    now = local_now()
-    now_ts = time.monotonic()
-    mk = now.strftime('%Y-%m')
+    """Read the interface counters once and accumulate the delta in memory."""
     with LOCK:
+        meter = METER
+        try:
+            rx, tx = read_interface_counters(meter.interface)
+        except (OSError, ValueError) as exc:
+            if meter.counter_error is None:
+                LOG.warning('Cannot read traffic counters for %s: %s', meter.interface, exc)
+            meter.counter_error = str(exc)
+            return False
+        if meter.counter_error is not None:
+            LOG.info('Traffic counters for %s are readable again', meter.interface)
+            meter.counter_error = None
+
+        now = local_now()
+        mono = time.monotonic()
+        catch_up = meter.last_rx is None
+        if catch_up:
+            with connect() as con:
+                ensure_interface_state(con, meter.interface)
+                row = con.execute('SELECT last_rx,last_tx FROM usage_state WHERE interface=?',
+                                  (meter.interface,)).fetchone()
+            meter.last_rx, meter.last_tx = int(row['last_rx']), int(row['last_tx'])
+
+        drx = counter_delta(rx, meter.last_rx)
+        dtx = counter_delta(tx, meter.last_tx)
+        if not catch_up and meter.last_rate_ts is not None:
+            elapsed = mono - meter.last_rate_ts
+            if elapsed > 0:
+                meter.rate_rx = drx / elapsed
+                meter.rate_tx = dtx / elapsed
+        meter.last_rate_ts = mono
+        meter.last_rx, meter.last_tx = rx, tx
+        meter.updated_at = now.isoformat()
+        meter.dirty = True
+
+        meter.pending_rx += drx
+        meter.pending_tx += dtx
+        for bucket, key in ((meter.pending_daily, now.strftime('%Y-%m-%d')),
+                            (meter.pending_monthly, now.strftime('%Y-%m'))):
+            totals = bucket.setdefault(key, [0, 0])
+            totals[0] += drx
+            totals[1] += dtx
+        # Traffic from a catch-up sample happened at an unknown time while the
+        # app was stopped: count it in the totals, but keep it off the speed
+        # graph, where it would show as one huge spike.
+        if not catch_up:
+            meter.pending_samples.append((now.timestamp(), drx, dtx))
+        return True
+
+
+def flush():
+    """Write the accumulated in-memory deltas to SQLite in one transaction."""
+    with LOCK:
+        meter = METER
+        if not meter.dirty:
+            return
+        interface = meter.interface
         with connect() as con:
             ensure_interface_state(con, interface)
-            row = con.execute('SELECT * FROM usage_state WHERE interface=?', (interface,)).fetchone()
-            drx = rx - int(row['last_rx']) if rx >= int(row['last_rx']) else rx
-            dtx = tx - int(row['last_tx']) if tx >= int(row['last_tx']) else tx
-            elapsed = now_ts - LAST_RATE_TS if LAST_RATE_TS is not None else 0
-            if elapsed > 0:
-                RATE_RX = max(0, drx) / elapsed
-                RATE_TX = max(0, dtx) / elapsed
-            LAST_RATE_TS = now_ts
-            if row['month_key'] != mk:
-                month_rx = month_tx = 0
-            else:
-                month_rx, month_tx = int(row['month_rx']), int(row['month_tx'])
-            month_rx += max(0, drx)
-            month_tx += max(0, dtx)
             con.execute('''UPDATE usage_state SET last_rx=?,last_tx=?,total_rx=total_rx+?,total_tx=total_tx+?,
-                month_key=?,month_rx=?,month_tx=?,updated_at=? WHERE interface=?''',
-                (rx, tx, max(0, drx), max(0, dtx), mk, month_rx, month_tx, now.isoformat(), interface))
-            con.execute('''INSERT INTO usage_monthly(interface,month_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)
-                ON CONFLICT(interface,month_key) DO UPDATE SET rx_bytes=rx_bytes+excluded.rx_bytes,
-                tx_bytes=tx_bytes+excluded.tx_bytes''', (interface, mk, max(0, drx), max(0, dtx)))
-            con.execute('INSERT INTO usage_samples(interface,timestamp,rx_bytes,tx_bytes) VALUES(?,?,?,?)',
-                        (interface, now.timestamp(), max(0, drx), max(0, dtx)))
-            con.execute('''INSERT INTO usage_daily(interface,date_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)
+                updated_at=? WHERE interface=?''',
+                (meter.last_rx, meter.last_tx, meter.pending_rx, meter.pending_tx, meter.updated_at, interface))
+            con.executemany('INSERT INTO usage_samples(interface,timestamp,rx_bytes,tx_bytes) VALUES(?,?,?,?)',
+                            [(interface, ts, rx, tx) for ts, rx, tx in meter.pending_samples])
+            con.executemany('''INSERT INTO usage_daily(interface,date_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)
                 ON CONFLICT(interface,date_key) DO UPDATE SET rx_bytes=rx_bytes+excluded.rx_bytes,
                 tx_bytes=tx_bytes+excluded.tx_bytes''',
-                (interface, now.strftime('%Y-%m-%d'), max(0, drx), max(0, dtx)))
-            # Retention cleanup is intentionally handled by cleanup_history(), not
-            # on every sample, to reduce SQLite writes on Raspberry Pi SD cards.
+                [(interface, key, rx, tx) for key, (rx, tx) in meter.pending_daily.items()])
+            con.executemany('''INSERT INTO usage_monthly(interface,month_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)
+                ON CONFLICT(interface,month_key) DO UPDATE SET rx_bytes=rx_bytes+excluded.rx_bytes,
+                tx_bytes=tx_bytes+excluded.tx_bytes''',
+                [(interface, key, rx, tx) for key, (rx, tx) in meter.pending_monthly.items()])
+        meter.clear_pending()
+        meter.dirty = False
 
 
 def cleanup_history():
-    """Prune old high-resolution samples and long-term aggregates periodically."""
+    """Prune old high-resolution samples and long-term aggregates."""
     now = local_now()
-    sample_cutoff = now.timestamp() - 7 * 86400
+    sample_cutoff = now.timestamp() - SAMPLE_RETENTION_SECONDS
     daily_cutoff = (now.date() - timedelta(days=400)).strftime('%Y-%m-%d')
     monthly_cutoff = (now.date().replace(day=1) - timedelta(days=5 * 365)).strftime('%Y-%m')
     with LOCK:
@@ -194,28 +312,61 @@ def cleanup_history():
 def sampler():
     # Schedule against monotonic time so processing delays do not accumulate drift.
     next_sample = time.monotonic()
-    last_cleanup = 0.0
+    last_flush = next_sample
+    last_cleanup = float('-inf')
     while True:
-        sample_once()
+        try:
+            sample_once()
+        except Exception:
+            LOG.exception('Sampling failed')
         now_mono = time.monotonic()
-        if now_mono - last_cleanup >= 6 * 60 * 60:
+        if now_mono - last_flush >= FLUSH_SECONDS:
+            last_flush = now_mono
+            try:
+                flush()
+            except Exception:
+                LOG.exception('Writing samples to the database failed; will retry')
+        if now_mono - last_cleanup >= CLEANUP_INTERVAL_SECONDS:
+            last_cleanup = now_mono
             try:
                 cleanup_history()
-                last_cleanup = now_mono
             except Exception:
-                APP.logger.exception('History cleanup failed')
+                LOG.exception('History cleanup failed')
         next_sample += POLL_SECONDS
         delay = next_sample - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         else:
-            # If the process was paused or overloaded, avoid a burst of catch-up writes.
+            # If the process was paused or overloaded, avoid a burst of catch-up reads.
             next_sample = time.monotonic()
+
+
+def error(message, status):
+    return jsonify({'error': message}), status
+
+
+@APP.before_request
+def protect_writes():
+    """Block cross-site requests that change data (CSRF).
+
+    Requiring a JSON body means a browser must send a CORS preflight for any
+    cross-origin request, which this app never approves. The Origin check
+    covers browsers that send one anyway.
+    """
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    if not request.is_json:
+        return error('Requests that change data must send a JSON body.', 415)
+    origin = request.headers.get('Origin')
+    if origin and urlsplit(origin).netloc != request.host:
+        return error('Cross-site requests are not allowed.', 403)
+    return None
 
 
 @APP.get('/')
 def index():
-    return render_template('index.html', interface=ACTIVE_INTERFACE, display_name=DISPLAY_NAME)
+    return render_template('index.html', interface=METER.interface, display_name=DISPLAY_NAME,
+                           poll_seconds=POLL_SECONDS)
 
 
 def read_appearance(con):
@@ -225,95 +376,110 @@ def read_appearance(con):
     return result
 
 
+def read_counter_mapping(con):
+    mapping = {r['key']: r['value'] for r in con.execute(
+        "SELECT key,value FROM settings WHERE key IN ('download_counter','upload_counter')").fetchall()}
+    return mapping.get('download_counter', 'rx'), mapping.get('upload_counter', 'tx')
+
+
 @APP.get('/api/interfaces')
 def interfaces():
     with connect() as con:
         appearance = read_appearance(con)
-        mapping = {r['key']: r['value'] for r in con.execute("SELECT key,value FROM settings WHERE key IN ('download_counter','upload_counter')").fetchall()}
-    return jsonify({'interfaces': available_interfaces(), 'selected': ACTIVE_INTERFACE, 'display_name': DISPLAY_NAME,
-                    'download_counter': mapping.get('download_counter', 'rx'), 'upload_counter': mapping.get('upload_counter', 'tx'),
+        download_counter, upload_counter = read_counter_mapping(con)
+    return jsonify({'interfaces': available_interfaces(), 'selected': METER.interface, 'display_name': DISPLAY_NAME,
+                    'download_counter': download_counter, 'upload_counter': upload_counter,
                     'appearance': appearance})
+
+
+def is_hex_color(value):
+    return len(value) == 7 and value.startswith('#') and all(c in '0123456789abcdefABCDEF' for c in value[1:])
 
 
 @APP.post('/api/settings')
 def save_settings():
-    global ACTIVE_INTERFACE, DISPLAY_NAME, RATE_RX, RATE_TX, LAST_RATE_TS
+    global DISPLAY_NAME, METER
     data = request.get_json(silent=True) or {}
-    new_interface = str(data.get('interface', ACTIVE_INTERFACE)).strip()
+    new_interface = str(data.get('interface', METER.interface)).strip()
     new_name = str(data.get('display_name', DISPLAY_NAME)).strip()[:48] or 'Internet Usage'
     download_counter = str(data.get('download_counter', 'rx')).lower()
     upload_counter = str(data.get('upload_counter', 'tx')).lower()
     if download_counter not in ('rx', 'tx') or upload_counter not in ('rx', 'tx') or download_counter == upload_counter:
-        return jsonify({'error': 'Choose RX for one direction and TX for the other.'}), 400
+        return error('Choose RX for one direction and TX for the other.', 400)
     appearance = {}
     for key in COLOR_KEYS:
         if key in data:
             value = str(data[key]).strip()
-            if len(value) != 7 or not value.startswith('#') or any(c not in '0123456789abcdefABCDEF' for c in value[1:]):
-                return jsonify({'error': f'Invalid color value for {key}'}), 400
+            if not is_hex_color(value):
+                return error(f'Invalid color value for {key}', 400)
             appearance[key] = value
     if 'title_alignment' in data:
         alignment = str(data['title_alignment'])
         if alignment not in ('left', 'center', 'right'):
-            return jsonify({'error': 'Invalid title alignment'}), 400
+            return error('Invalid title alignment', 400)
         appearance['title_alignment'] = alignment
     if 'logo_width' in data:
-        try: width = max(40, min(320, int(data['logo_width'])))
-        except (TypeError, ValueError): return jsonify({'error': 'Invalid logo width'}), 400
+        try:
+            width = max(40, min(320, int(data['logo_width'])))
+        except (TypeError, ValueError):
+            return error('Invalid logo width', 400)
         appearance['logo_width'] = str(width)
     if 'logo_data' in data:
         logo = str(data['logo_data'] or '')
-        allowed = ('data:image/png;base64,', 'data:image/jpeg;base64,', 'data:image/webp;base64,', 'data:image/svg+xml;base64,')
-        if logo and (not logo.startswith(allowed) or len(logo) > 700000):
-            return jsonify({'error': 'Logo must be PNG, JPG, WEBP or SVG and under 500 KB'}), 400
+        if logo and (not logo.startswith(LOGO_PREFIXES) or len(logo) > 700000):
+            return error('Logo must be PNG, JPG, WEBP or SVG and under 500 KB', 400)
         appearance['logo_data'] = logo
     if new_interface not in available_interfaces():
-        return jsonify({'error': 'Selected network interface is not available'}), 400
+        return error('Selected network interface is not available', 400)
     with LOCK:
-        # Sample the old interface before switching so its accumulated totals are retained.
+        # Record the old interface's traffic before switching so its totals are kept.
         sample_once()
+        flush()
         with connect() as con:
             ensure_interface_state(con, new_interface)
-            con.execute("INSERT INTO settings(key,value) VALUES('interface',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (new_interface,))
-            con.execute("INSERT INTO settings(key,value) VALUES('display_name',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (new_name,))
-            con.execute("INSERT INTO settings(key,value) VALUES('download_counter',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (download_counter,))
-            con.execute("INSERT INTO settings(key,value) VALUES('upload_counter',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (upload_counter,))
+            upsert_setting(con, 'interface', new_interface)
+            upsert_setting(con, 'display_name', new_name)
+            upsert_setting(con, 'download_counter', download_counter)
+            upsert_setting(con, 'upload_counter', upload_counter)
             for key, value in appearance.items():
-                con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
-        ACTIVE_INTERFACE = new_interface
+                upsert_setting(con, key, value)
+        if new_interface != METER.interface:
+            # The new meter loads this interface's saved baseline on its first sample.
+            METER = Meter(new_interface)
         DISPLAY_NAME = new_name
-        RATE_RX = RATE_TX = 0.0
-        LAST_RATE_TS = None
-    with connect() as con: saved_appearance = read_appearance(con)
-    return jsonify({'ok': True, 'interface': ACTIVE_INTERFACE, 'display_name': DISPLAY_NAME,
-                    'download_counter': download_counter, 'upload_counter': upload_counter, 'appearance': saved_appearance})
+    with connect() as con:
+        saved_appearance = read_appearance(con)
+    return jsonify({'ok': True, 'interface': METER.interface, 'display_name': DISPLAY_NAME,
+                    'download_counter': download_counter, 'upload_counter': upload_counter,
+                    'appearance': saved_appearance})
 
 
 @APP.get('/api/status')
 def status():
-    interface = ACTIVE_INTERFACE
     with LOCK:
+        meter = METER
         with connect() as con:
-            row = con.execute('SELECT * FROM usage_state WHERE interface=?', (interface,)).fetchone()
-            months = con.execute('SELECT month_key,rx_bytes,tx_bytes FROM usage_monthly WHERE interface=? ORDER BY month_key DESC LIMIT 12', (interface,)).fetchall()
+            row = con.execute('SELECT * FROM usage_state WHERE interface=?', (meter.interface,)).fetchone()
+        pending_rx, pending_tx = meter.pending_rx, meter.pending_tx
+        rate_rx, rate_tx = meter.rate_rx, meter.rate_tx
+        updated_at = meter.updated_at
+        counter_error = meter.counter_error
     if row is None:
-        return jsonify({'error': 'Usage database is not initialized'}), 500
+        return error('Usage database is not initialized', 500)
     reset_at = row['reset_at'] or row['updated_at']
     try:
         elapsed_since_reset = max(1.0, (local_now() - datetime.fromisoformat(reset_at)).total_seconds())
-    except Exception:
+    except (TypeError, ValueError):
         elapsed_since_reset = 1.0
-    download_since_reset = max(0, int(row['total_rx']) - int(row['reset_rx']))
-    upload_since_reset = max(0, int(row['total_tx']) - int(row['reset_tx']))
-    return jsonify({'interface': interface, 'display_name': DISPLAY_NAME,
-        'rx_bps': RATE_RX, 'tx_bps': RATE_TX, 'download_bps': RATE_RX, 'upload_bps': RATE_TX,
-        'average_rx_bps': download_since_reset / elapsed_since_reset,
-        'average_tx_bps': upload_since_reset / elapsed_since_reset,
-        'average_download_bps': download_since_reset / elapsed_since_reset,
-        'average_upload_bps': upload_since_reset / elapsed_since_reset,
-        'rx_since_reset': download_since_reset, 'tx_since_reset': upload_since_reset,
-        'download_since_reset': download_since_reset, 'upload_since_reset': upload_since_reset,
-        'reset_at': reset_at, 'updated_at': row['updated_at']})
+    rx_since_reset = max(0, int(row['total_rx']) + pending_rx - int(row['reset_rx']))
+    tx_since_reset = max(0, int(row['total_tx']) + pending_tx - int(row['reset_tx']))
+    return jsonify({'interface': meter.interface, 'display_name': DISPLAY_NAME,
+                    'rx_bps': rate_rx, 'tx_bps': rate_tx,
+                    'average_rx_bps': rx_since_reset / elapsed_since_reset,
+                    'average_tx_bps': tx_since_reset / elapsed_since_reset,
+                    'rx_since_reset': rx_since_reset, 'tx_since_reset': tx_since_reset,
+                    'reset_at': reset_at, 'updated_at': updated_at or row['updated_at'],
+                    'poll_seconds': POLL_SECONDS, 'counter_error': counter_error})
 
 
 @APP.get('/api/usage')
@@ -321,32 +487,36 @@ def usage_history():
     try:
         seconds = int(request.args.get('seconds', '0'))
     except (TypeError, ValueError):
-        return jsonify({'error': 'Invalid time range'}), 400
-    if seconds not in (0, 60, 180, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400):
-        return jsonify({'error': 'Unsupported time range'}), 400
+        return error('Invalid time range', 400)
+    if seconds not in USAGE_RANGES:
+        return error('Unsupported time range', 400)
+    flush()
     now = local_now().timestamp()
-    interface = ACTIVE_INTERFACE
-    with LOCK:
-        with connect() as con:
-            state = con.execute('SELECT COALESCE(reset_at,updated_at) AS reset_at,total_rx,total_tx,reset_rx,reset_tx FROM usage_state WHERE interface=?', (interface,)).fetchone()
-            if state is None:
-                return jsonify({'error': 'Usage database is not initialized'}), 500
-            start = datetime.fromisoformat(state['reset_at']).timestamp() if seconds == 0 else now - seconds
-            bucket_seconds = max(float(POLL_SECONDS), (now - start) / 800 if now > start else float(POLL_SECONDS))
-            rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
-                SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
-                WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
-                (start, bucket_seconds, interface, start)).fetchall()
-            totals = con.execute('''SELECT COALESCE(SUM(rx_bytes),0) AS rx_bytes,
-                COALESCE(SUM(tx_bytes),0) AS tx_bytes FROM usage_samples
-                WHERE interface=? AND timestamp>=?''', (interface, start)).fetchone()
-    download_bytes = max(0, int(state['total_rx']) - int(state['reset_rx'])) if seconds == 0 else int(totals['rx_bytes'])
-    upload_bytes = max(0, int(state['total_tx']) - int(state['reset_tx'])) if seconds == 0 else int(totals['tx_bytes'])
-    samples = [{'time': min(now, start + (int(x['bucket']) + 1) * bucket_seconds),
-                'download': int(x['rx_bytes']) / bucket_seconds,
-                'upload': int(x['tx_bytes']) / bucket_seconds} for x in rows]
-    return jsonify({'interface': interface, 'start': start, 'end': now,
-        'download_bytes': download_bytes, 'upload_bytes': upload_bytes, 'samples': samples})
+    interface = METER.interface
+    with connect() as con:
+        state = con.execute('''SELECT COALESCE(reset_at,updated_at) AS reset_at,total_rx,total_tx,reset_rx,reset_tx
+            FROM usage_state WHERE interface=?''', (interface,)).fetchone()
+        if state is None:
+            return error('Usage database is not initialized', 500)
+        start = datetime.fromisoformat(state['reset_at']).timestamp() if seconds == 0 else now - seconds
+        bucket_seconds = max(float(POLL_SECONDS), (now - start) / MAX_GRAPH_POINTS)
+        rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
+            SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
+            WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
+            (start, bucket_seconds, interface, start)).fetchall()
+    if seconds == 0:
+        # Since-reset totals come from the cumulative counters, which also
+        # include traffic recorded while the app was stopped.
+        rx_bytes = max(0, int(state['total_rx']) - int(state['reset_rx']))
+        tx_bytes = max(0, int(state['total_tx']) - int(state['reset_tx']))
+    else:
+        rx_bytes = sum(int(r['rx_bytes']) for r in rows)
+        tx_bytes = sum(int(r['tx_bytes']) for r in rows)
+    samples = [{'time': min(now, start + (int(r['bucket']) + 1) * bucket_seconds),
+                'rx': int(r['rx_bytes']) / bucket_seconds,
+                'tx': int(r['tx_bytes']) / bucket_seconds} for r in rows]
+    return jsonify({'interface': interface, 'start': start, 'end': now, 'bucket_seconds': bucket_seconds,
+                    'rx_bytes': rx_bytes, 'tx_bytes': tx_bytes, 'samples': samples})
 
 
 @APP.get('/api/daily')
@@ -355,62 +525,74 @@ def daily_usage():
     try:
         first_day = datetime.strptime(month + '-01', '%Y-%m-%d').date()
     except ValueError:
-        return jsonify({'error': 'Invalid calendar month'}), 400
+        return error('Invalid calendar month', 400)
     next_month = (first_day.replace(day=28) + timedelta(days=4)).replace(day=1)
-    interface = ACTIVE_INTERFACE
-    with LOCK:
-        with connect() as con:
-            rows = con.execute('''SELECT date_key,rx_bytes,tx_bytes FROM usage_daily
-                WHERE interface=? AND date_key>=? AND date_key<? ORDER BY date_key''',
-                (interface, first_day.isoformat(), next_month.isoformat())).fetchall()
-    return jsonify({'month': month, 'days': [{'date': r['date_key'], 'download_bytes': int(r['rx_bytes']),
-                              'upload_bytes': int(r['tx_bytes'])} for r in rows]})
+    flush()
+    with connect() as con:
+        rows = con.execute('''SELECT date_key,rx_bytes,tx_bytes FROM usage_daily
+            WHERE interface=? AND date_key>=? AND date_key<? ORDER BY date_key''',
+            (METER.interface, first_day.isoformat(), next_month.isoformat())).fetchall()
+    return jsonify({'month': month, 'days': [{'date': r['date_key'], 'rx_bytes': int(r['rx_bytes']),
+                                              'tx_bytes': int(r['tx_bytes'])} for r in rows]})
+
+
+@APP.get('/api/monthly')
+def monthly_usage():
+    flush()
+    with connect() as con:
+        rows = con.execute('''SELECT month_key,rx_bytes,tx_bytes FROM usage_monthly
+            WHERE interface=? ORDER BY month_key DESC LIMIT 12''', (METER.interface,)).fetchall()
+    return jsonify({'months': [{'month': r['month_key'], 'rx_bytes': int(r['rx_bytes']),
+                                'tx_bytes': int(r['tx_bytes'])} for r in rows]})
 
 
 @APP.post('/api/reset')
 def reset():
-    sample_once()
-    reset_time = local_now().isoformat()
+    """Start the since-reset totals from now. History is kept."""
     with LOCK:
+        sample_once()
+        flush()
+        reset_time = local_now().isoformat()
         with connect() as con:
-            row = con.execute('SELECT total_rx,total_tx FROM usage_state WHERE interface=?', (ACTIVE_INTERFACE,)).fetchone()
+            row = con.execute('SELECT total_rx,total_tx FROM usage_state WHERE interface=?',
+                              (METER.interface,)).fetchone()
             if row is None:
-                return jsonify({'error': 'Usage database is not initialized'}), 500
-            con.execute('''UPDATE usage_state SET reset_rx=?, reset_tx=?, reset_at=? WHERE interface=?''',
-                        (int(row['total_rx']), int(row['total_tx']), reset_time, ACTIVE_INTERFACE))
+                return error('Usage database is not initialized', 500)
+            con.execute('UPDATE usage_state SET reset_rx=?, reset_tx=?, reset_at=? WHERE interface=?',
+                        (int(row['total_rx']), int(row['total_tx']), reset_time, METER.interface))
     return jsonify({'ok': True, 'reset_at': reset_time})
 
 
 @APP.post('/api/reset-all')
 def reset_all():
     """Clear all stored usage and history for the currently selected interface."""
-    global RATE_RX, RATE_TX, LAST_RATE_TS
-    interface = ACTIVE_INTERFACE
-    try:
-        rx, tx = read_interface_counters(interface)
-    except Exception as exc:
-        return jsonify({'error': f'Cannot read interface counters: {exc}'}), 503
-    now = local_now()
-    reset_time = now.isoformat()
-    month_key = now.strftime('%Y-%m')
-    date_key = now.strftime('%Y-%m-%d')
     with LOCK:
+        meter = METER
+        interface = meter.interface
+        try:
+            rx, tx = read_interface_counters(interface)
+        except (OSError, ValueError) as exc:
+            return error(f'Cannot read interface counters: {exc}', 503)
+        now = local_now()
+        reset_time = now.isoformat()
         with connect() as con:
-            row = con.execute('SELECT interface FROM usage_state WHERE interface=?', (interface,)).fetchone()
-            if row is None:
-                ensure_interface_state(con, interface)
+            ensure_interface_state(con, interface)
             con.execute('''UPDATE usage_state SET last_rx=?,last_tx=?,total_rx=0,total_tx=0,
-                reset_rx=0,reset_tx=0,month_key=?,month_rx=0,month_tx=0,updated_at=?,reset_at=?
-                WHERE interface=?''', (rx, tx, month_key, reset_time, reset_time, interface))
+                reset_rx=0,reset_tx=0,updated_at=?,reset_at=? WHERE interface=?''',
+                (rx, tx, reset_time, reset_time, interface))
             con.execute('DELETE FROM usage_samples WHERE interface=?', (interface,))
             con.execute('DELETE FROM usage_daily WHERE interface=?', (interface,))
             con.execute('DELETE FROM usage_monthly WHERE interface=?', (interface,))
             con.execute('INSERT INTO usage_daily(interface,date_key,rx_bytes,tx_bytes) VALUES(?,?,0,0)',
-                        (interface, date_key))
+                        (interface, now.strftime('%Y-%m-%d')))
             con.execute('INSERT INTO usage_monthly(interface,month_key,rx_bytes,tx_bytes) VALUES(?,?,0,0)',
-                        (interface, month_key))
-        RATE_RX = RATE_TX = 0.0
-        LAST_RATE_TS = time.monotonic()
+                        (interface, now.strftime('%Y-%m')))
+        meter.clear_pending()
+        meter.dirty = False
+        meter.last_rx, meter.last_tx = rx, tx
+        meter.rate_rx = meter.rate_tx = 0.0
+        meter.last_rate_ts = time.monotonic()
+        meter.updated_at = reset_time
     return jsonify({'ok': True, 'reset_at': reset_time, 'cleared': 'all_usage_history'})
 
 
@@ -418,12 +600,23 @@ def reset_all():
 def health():
     try:
         read_interface_counters()
-        return jsonify({'ok': True, 'interface': ACTIVE_INTERFACE})
-    except Exception as e:
-        return jsonify({'ok': False, 'interface': ACTIVE_INTERFACE, 'error': str(e)}), 503
+        return jsonify({'ok': True, 'interface': METER.interface})
+    except (OSError, ValueError) as e:
+        return jsonify({'ok': False, 'interface': METER.interface, 'error': str(e)}), 503
+
+
+def main():
+    from waitress import serve
+
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    init_db()
+    # Write pending samples on shutdown (docker stop sends SIGTERM).
+    atexit.register(flush)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    threading.Thread(target=sampler, name='sampler', daemon=True).start()
+    LOG.info('Measuring %s every %ss on http://%s:%s', METER.interface, POLL_SECONDS, HOST, PORT)
+    serve(APP, host=HOST, port=PORT, threads=8)
 
 
 if __name__ == '__main__':
-    init_db()
-    threading.Thread(target=sampler, daemon=True).start()
-    APP.run(host='0.0.0.0', port=8787, threaded=True)
+    main()

@@ -1,0 +1,8 @@
+.git
+.github
+data
+*.sqlite3*
+__pycache__
+*.pyc
+tests
+.pytest_cache
