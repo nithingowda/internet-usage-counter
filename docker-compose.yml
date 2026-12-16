@@ -3,12 +3,18 @@ services:
     build: .
     container_name: Internet-Data-Usage-Counter
     restart: unless-stopped
+    # Host networking lets the container see the host's network interfaces;
+    # its /sys/class/net then already lists them, so no /sys mount is needed.
     network_mode: host
     environment:
       INTERFACE: eth0
       DATA_DIR: /data
+      PORT: "8787"
       POLL_SECONDS: "2"
+      FLUSH_SECONDS: "30"
       TZ: Asia/Kolkata
     volumes:
       - ./data:/data
-      - /sys/class/net:/sys/class/net:ro
+      # If the dashboard shows no interfaces or "cannot read counters",
+      # uncomment this line:
+      # - /sys/class/net:/sys/class/net:ro

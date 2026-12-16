@@ -1,0 +1,283 @@
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import app as usage_app  # noqa: E402
+
+TZ = ZoneInfo('Asia/Kolkata')
+JSON = {'Content-Type': 'application/json'}
+
+
+class FakeSys:
+    """A fake /sys/class/net with writable rx/tx counters."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def set(self, interface, rx, tx):
+        stats = self.root / interface / 'statistics'
+        stats.mkdir(parents=True, exist_ok=True)
+        (stats / 'rx_bytes').write_text(f'{rx}\n')
+        (stats / 'tx_bytes').write_text(f'{tx}\n')
+
+
+class Clock:
+    def __init__(self, start):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, **kwargs):
+        self.now += timedelta(**kwargs)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    sysfs = FakeSys(tmp_path / 'sys')
+    sysfs.set('eth0', 1000, 500)
+    sysfs.set('wlan0', 0, 0)
+    clock = Clock(datetime(2026, 3, 31, 23, 59, 0, tzinfo=TZ))
+    monkeypatch.setattr(usage_app, 'SYS_NET', str(sysfs.root))
+    monkeypatch.setattr(usage_app, 'DATA_DIR', str(tmp_path / 'data'))
+    monkeypatch.setattr(usage_app, 'DB_PATH', str(tmp_path / 'data' / 'usage.sqlite3'))
+    monkeypatch.setattr(usage_app, 'local_now', clock)
+    monkeypatch.setattr(usage_app, 'METER', usage_app.Meter('eth0'))
+    usage_app.init_db()
+    usage_app.APP.config['TESTING'] = True
+    return sysfs, clock, usage_app.APP.test_client()
+
+
+def db_rows(sql, *args):
+    con = sqlite3.connect(usage_app.DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+def test_counter_delta_handles_counter_reset():
+    assert usage_app.counter_delta(1500, 1000) == 500
+    assert usage_app.counter_delta(1000, 1000) == 0
+    # Lower reading = kernel counter restarted (e.g. reboot): count from zero.
+    assert usage_app.counter_delta(300, 1000) == 300
+
+
+def test_samples_accumulate_and_flush(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()  # loads the baseline (1000, 500)
+    for rx, tx in ((2000, 700), (5000, 1000)):
+        clock.advance(seconds=2)
+        sysfs.set('eth0', rx, tx)
+        usage_app.sample_once()
+
+    # Status includes pending, unflushed traffic.
+    status = client.get('/api/status').get_json()
+    assert status['rx_since_reset'] == 4000
+    assert status['tx_since_reset'] == 500
+    assert db_rows('SELECT total_rx FROM usage_state')[0]['total_rx'] == 0
+
+    usage_app.flush()
+    state = db_rows('SELECT * FROM usage_state WHERE interface=?', 'eth0')[0]
+    assert (state['total_rx'], state['total_tx'], state['last_rx']) == (4000, 500, 5000)
+    assert len(db_rows('SELECT * FROM usage_samples')) == 2
+    assert client.get('/api/status').get_json()['rx_since_reset'] == 4000
+
+
+def test_counter_reset_after_reboot_counts_new_traffic(env):
+    sysfs, clock, _ = env
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 300, 100)  # counters restarted below the last reading
+    usage_app.sample_once()
+    usage_app.flush()
+    state = db_rows('SELECT total_rx,total_tx FROM usage_state')[0]
+    assert (state['total_rx'], state['total_tx']) == (300, 100)
+
+
+def test_day_and_month_rollover(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    clock.advance(seconds=30)  # 31 Mar 23:59:30
+    sysfs.set('eth0', 1100, 510)
+    usage_app.sample_once()
+    clock.advance(seconds=60)  # 1 Apr 00:00:30
+    sysfs.set('eth0', 1300, 540)
+    usage_app.sample_once()
+
+    march = client.get('/api/daily?month=2026-03').get_json()['days']
+    april = client.get('/api/daily?month=2026-04').get_json()['days']
+    assert march == [{'date': '2026-03-31', 'rx_bytes': 100, 'tx_bytes': 10}]
+    assert april == [{'date': '2026-04-01', 'rx_bytes': 200, 'tx_bytes': 30}]
+    months = client.get('/api/monthly').get_json()['months']
+    assert [(m['month'], m['rx_bytes']) for m in months] == [('2026-04', 200), ('2026-03', 100)]
+
+
+def test_restart_traffic_counts_in_totals_but_not_graph(env, monkeypatch):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 2000, 600)
+    usage_app.sample_once()
+    usage_app.flush()
+
+    # Simulate a restart: new in-memory state, counters moved on meanwhile.
+    monkeypatch.setattr(usage_app, 'METER', usage_app.Meter('eth0'))
+    clock.advance(minutes=10)
+    sysfs.set('eth0', 50_000_000, 600)
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 50_001_000, 600)
+    usage_app.sample_once()
+    usage_app.flush()
+
+    state = db_rows('SELECT total_rx FROM usage_state')[0]
+    assert state['total_rx'] == 50_001_000 - 1000
+    samples = db_rows('SELECT rx_bytes FROM usage_samples ORDER BY timestamp')
+    # The catch-up delta (~50 MB) is not a graph sample.
+    assert [s['rx_bytes'] for s in samples] == [1000, 1000]
+    assert usage_app.METER.rate_rx > 0
+
+
+def test_usage_history_buckets(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    rx = 1000
+    for _ in range(10):
+        clock.advance(seconds=2)
+        rx += 2000
+        sysfs.set('eth0', rx, 500)
+        usage_app.sample_once()
+
+    data = client.get('/api/usage?seconds=60').get_json()
+    assert data['rx_bytes'] == 20000
+    assert data['bucket_seconds'] == usage_app.POLL_SECONDS
+    assert len(data['samples']) == 10
+    assert all(s['rx'] == pytest.approx(1000) for s in data['samples'])
+    assert all(data['start'] <= s['time'] <= data['end'] for s in data['samples'])
+
+    # Long ranges are aggregated into at most ~800 points.
+    day = client.get('/api/usage?seconds=86400').get_json()
+    assert day['bucket_seconds'] == pytest.approx(86400 / usage_app.MAX_GRAPH_POINTS)
+    assert sum(s['rx'] * day['bucket_seconds'] for s in day['samples']) == pytest.approx(20000)
+
+    assert client.get('/api/usage?seconds=7').status_code == 400
+
+
+def test_writes_require_json_and_same_origin(env):
+    _, _, client = env
+    # A plain cross-site form/fetch POST is rejected.
+    assert client.post('/api/reset-all').status_code == 415
+    assert client.post('/api/reset-all', data='x', content_type='text/plain').status_code == 415
+    # JSON from another origin is rejected.
+    response = client.post('/api/reset', json={}, headers={'Origin': 'http://evil.example'})
+    assert response.status_code == 403
+    # JSON from the dashboard itself is accepted.
+    assert client.post('/api/reset', json={}, headers={'Origin': 'http://localhost'}).status_code == 200
+    assert client.post('/api/reset', json={}).status_code == 200
+
+
+def test_reset_keeps_history_and_reset_all_clears_it(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 3000, 900)
+    usage_app.sample_once()
+
+    assert client.post('/api/reset', json={}).status_code == 200
+    status = client.get('/api/status').get_json()
+    assert status['rx_since_reset'] == 0
+    assert len(db_rows('SELECT * FROM usage_daily WHERE rx_bytes>0')) == 1
+
+    assert client.post('/api/reset-all', json={}).status_code == 200
+    assert db_rows('SELECT * FROM usage_samples') == []
+    assert db_rows('SELECT * FROM usage_daily WHERE rx_bytes>0') == []
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 3500, 900)
+    usage_app.sample_once()
+    assert client.get('/api/status').get_json()['rx_since_reset'] == 500
+
+
+def test_switching_interface_keeps_each_interface_totals(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 1500, 500)
+    usage_app.sample_once()
+
+    response = client.post('/api/settings', json={'interface': 'wlan0'})
+    assert response.status_code == 200
+    assert usage_app.METER.interface == 'wlan0'
+    assert client.post('/api/settings', json={'interface': 'nope0'}).status_code == 400
+
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('wlan0', 700, 0)
+    sysfs.set('eth0', 9000, 500)  # eth0 traffic while not selected
+    usage_app.sample_once()
+    assert client.get('/api/status').get_json()['rx_since_reset'] == 700
+
+    client.post('/api/settings', json={'interface': 'eth0'})
+    usage_app.sample_once()
+    usage_app.flush()
+    totals = {r['interface']: r['total_rx'] for r in db_rows('SELECT interface,total_rx FROM usage_state')}
+    assert totals == {'eth0': 8000, 'wlan0': 700}
+    # Switching back did not create a graph spike for eth0.
+    assert max(r['rx_bytes'] for r in db_rows("SELECT rx_bytes FROM usage_samples WHERE interface='eth0'")) == 500
+
+
+def test_migrates_legacy_month_columns(tmp_path, monkeypatch):
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir()
+    db_path = data_dir / 'usage.sqlite3'
+    con = sqlite3.connect(db_path)
+    con.execute('''CREATE TABLE usage_state (
+        interface TEXT PRIMARY KEY, last_rx INTEGER NOT NULL, last_tx INTEGER NOT NULL,
+        total_rx INTEGER NOT NULL DEFAULT 0, total_tx INTEGER NOT NULL DEFAULT 0,
+        reset_rx INTEGER NOT NULL DEFAULT 0, reset_tx INTEGER NOT NULL DEFAULT 0,
+        month_key TEXT NOT NULL, month_rx INTEGER NOT NULL DEFAULT 0,
+        month_tx INTEGER NOT NULL DEFAULT 0, updated_at TEXT)''')
+    con.execute("INSERT INTO usage_state VALUES ('eth0', 10, 20, 100, 200, 0, 0, '2026-03', 5, 5, '2026-03-01T00:00:00+05:30')")
+    con.commit()
+    con.close()
+
+    sysfs = FakeSys(tmp_path / 'sys')
+    sysfs.set('eth0', 10, 20)
+    sysfs.set('wlan0', 0, 0)
+    monkeypatch.setattr(usage_app, 'SYS_NET', str(sysfs.root))
+    monkeypatch.setattr(usage_app, 'DATA_DIR', str(data_dir))
+    monkeypatch.setattr(usage_app, 'DB_PATH', str(db_path))
+    monkeypatch.setattr(usage_app, 'METER', usage_app.Meter('eth0'))
+    usage_app.init_db()
+
+    columns = {r['name'] for r in db_rows('PRAGMA table_info(usage_state)')}
+    assert not columns & {'month_key', 'month_rx', 'month_tx'}
+    assert 'reset_at' in columns
+    assert db_rows("SELECT total_rx FROM usage_state WHERE interface='eth0'")[0]['total_rx'] == 100
+    # New interfaces can still be added after the migration.
+    with usage_app.connect() as con:
+        usage_app.ensure_interface_state(con, 'wlan0')
+    assert len(db_rows('SELECT * FROM usage_state')) == 2
+
+
+def test_health_reports_unreadable_interface(env):
+    sysfs, _, client = env
+    assert client.get('/health').status_code == 200
+    for name in ('rx_bytes', 'tx_bytes'):
+        (sysfs.root / 'eth0' / 'statistics' / name).unlink()
+    assert client.get('/health').status_code == 503
+    assert usage_app.sample_once() is False
+    assert client.get('/api/status').get_json()['counter_error']
+
+
+def test_index_serves_static_assets(env):
+    _, _, client = env
+    page = client.get('/').get_data(as_text=True)
+    assert '/static/app.js' in page and '/static/app.css' in page
+    assert client.get('/static/app.js').status_code == 200
