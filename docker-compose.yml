@@ -14,7 +14,7 @@ services:
       FLUSH_SECONDS: "30"
       TZ: Asia/Kolkata
     volumes:
-      - ./data:/data
+      - internetcounterdata:/data
       # If the dashboard shows no interfaces or "cannot read counters",
       # uncomment this line:
       # - /sys/class/net:/sys/class/net:ro
