@@ -353,8 +353,7 @@ async function refreshStatus() {
 }
 
 async function refreshHistory() {
-  try {
-    const seconds = state.rangeSeconds;
+  const seconds = state.rangeSeconds;
   try {
     const d = await getJson('/api/usage?seconds=' + seconds);
     if (seconds !== state.rangeSeconds) return; // range changed while loading
