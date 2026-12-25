@@ -354,7 +354,13 @@ async function refreshStatus() {
 
 async function refreshHistory() {
   try {
-    const d = await getJson('/api/usage?seconds=' + state.rangeSeconds);
+    const seconds = state.rangeSeconds;
+  try {
+    const d = await getJson('/api/usage?seconds=' + seconds);
+    if (seconds !== state.rangeSeconds) return; // range changed while loading
+    const total = directional(d.rx_bytes, d.tx_bytes);
+    $('graphCaption').textContent = `Last ${describeDuration(seconds)}: ` +
+      `${fmtBytes(total.download)} downloaded · ${fmtBytes(total.upload)} uploaded`;
     state.graph = {
       start: d.start,
       end: d.end,
@@ -478,8 +484,11 @@ function stopPolling() {
 $('chartUnit').addEventListener('change', e => { state.graphUnit = e.target.value; drawSpeedGraph(); });
 $('chartRange').addEventListener('change', e => {
   state.rangeSeconds = Number(e.target.value);
-  $('graphCaption').textContent = `Last ${describeDuration(state.rangeSeconds)} · stored history`;
+  // Show the same period in the Data usage section and the usage cards.
+  state.usageSeconds = state.rangeSeconds;
+  $('usageRange').value = String(state.rangeSeconds);
   refreshHistory();
+  refreshUsage();
 });
 $('usageRange').addEventListener('change', e => { state.usageSeconds = Number(e.target.value); refreshUsage(); });
 $('dailyMonth').value = currentMonthKey();
