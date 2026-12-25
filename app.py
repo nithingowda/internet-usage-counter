@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -28,6 +28,7 @@ TZ_NAME = os.environ.get('TZ', 'Asia/Kolkata')
 HOST = os.environ.get('HOST', '0.0.0.0')
 PORT = int(os.environ.get('PORT', '8787'))
 SYS_NET = '/sys/class/net'
+BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id'
 SAMPLE_RETENTION_SECONDS = 7 * 86400
 CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
 USAGE_RANGES = (0, 60, 180, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400)
@@ -64,6 +65,7 @@ class Meter:
         self.interface = interface
         self.last_rx: Optional[int] = None
         self.last_tx: Optional[int] = None
+        self.counter_id: Optional[str] = None
         self.dirty = False
         self.rate_rx = 0.0
         self.rate_tx = 0.0
@@ -106,10 +108,57 @@ def read_interface_counters(interface=None):
     return rx, tx
 
 
-def counter_delta(current: int, previous: int) -> int:
-    """Bytes since the previous reading. A lower reading means the kernel
-    counter was reset (reboot, driver reload), so count from zero."""
-    return current - previous if current >= previous else current
+def read_counter_id(interface) -> Optional[str]:
+    """Identify the kernel counter being read. It changes when the Pi reboots
+    or the interface is recreated, which both restart the counter from zero.
+    None when it cannot be determined."""
+    try:
+        with open(BOOT_ID_PATH) as f:
+            boot_id = f.read().strip()
+        with open(os.path.join(SYS_NET, interface, 'ifindex')) as f:
+            return f'{boot_id}:{f.read().strip()}'
+    except OSError:
+        return None
+
+
+def counter_delta(current: int, previous: int, restarted: bool = False) -> int:
+    """Bytes since the previous reading. A lower reading also means the kernel
+    counter restarted (reboot, driver reload), so count from zero."""
+    return current if restarted or current < previous else current - previous
+
+
+def boot_timestamp() -> float:
+    return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def split_by_day(since: Optional[str], now: datetime, rx: int, tx: int) -> List[Tuple[str, int, int]]:
+    """Spread traffic evenly over the days between `since` and `now`.
+
+    When the traffic really happened is unknown, so this is an estimate, but
+    the parts always add up to exactly rx and tx.
+    """
+    today = now.strftime('%Y-%m-%d')
+    try:
+        start = datetime.fromisoformat(since).astimezone(now.tzinfo)
+        # After a reboot the counter only covers the time since boot.
+        start = max(start, datetime.fromtimestamp(boot_timestamp(), now.tzinfo))
+    except (TypeError, ValueError):
+        return [(today, rx, tx)]
+    total = (now - start).total_seconds()
+    if total <= 0:
+        return [(today, rx, tx)]
+    parts = []
+    used_rx = used_tx = 0
+    day = start.date()
+    while day < now.date():
+        midnight = datetime.combine(day + timedelta(days=1), dt_time.min, tzinfo=now.tzinfo)
+        fraction = (midnight - start).total_seconds() / total
+        upto_rx, upto_tx = int(rx * fraction), int(tx * fraction)
+        parts.append((day.isoformat(), upto_rx - used_rx, upto_tx - used_tx))
+        used_rx, used_tx = upto_rx, upto_tx
+        day += timedelta(days=1)
+    parts.append((today, rx - used_rx, tx - used_tx))
+    return parts
 
 
 @contextmanager
@@ -147,7 +196,7 @@ def init_db():
             interface TEXT PRIMARY KEY, last_rx INTEGER NOT NULL, last_tx INTEGER NOT NULL,
             total_rx INTEGER NOT NULL DEFAULT 0, total_tx INTEGER NOT NULL DEFAULT 0,
             reset_rx INTEGER NOT NULL DEFAULT 0, reset_tx INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT, reset_at TEXT)''')
+            updated_at TEXT, reset_at TEXT, counter_id TEXT)''')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_samples (
             interface TEXT NOT NULL, timestamp REAL NOT NULL,
             rx_bytes INTEGER NOT NULL DEFAULT 0, tx_bytes INTEGER NOT NULL DEFAULT 0)''')
@@ -164,6 +213,8 @@ def init_db():
         columns = {r['name'] for r in con.execute('PRAGMA table_info(usage_state)').fetchall()}
         if 'reset_at' not in columns:
             con.execute('ALTER TABLE usage_state ADD COLUMN reset_at TEXT')
+        if 'counter_id' not in columns:
+            con.execute('ALTER TABLE usage_state ADD COLUMN counter_id TEXT')
         con.execute('UPDATE usage_state SET reset_at=COALESCE(reset_at, updated_at, ?)', (local_now().isoformat(),))
         # Older versions kept unused per-month counters in usage_state;
         # usage_monthly is the source of truth, so drop them.
@@ -200,9 +251,9 @@ def init_db():
         METER = Meter(interface)
 
 
-def insert_state_row(con, interface, last_rx, last_tx, timestamp, totals=(0, 0, 0, 0)):
-    columns = 'interface,last_rx,last_tx,total_rx,total_tx,reset_rx,reset_tx,updated_at,reset_at'
-    values = [interface, last_rx, last_tx, *totals, timestamp, timestamp]
+def insert_state_row(con, interface, last_rx, last_tx, timestamp, totals=(0, 0, 0, 0), counter_id=None):
+    columns = 'interface,last_rx,last_tx,total_rx,total_tx,reset_rx,reset_tx,updated_at,reset_at,counter_id'
+    values = [interface, last_rx, last_tx, *totals, timestamp, timestamp, counter_id]
     if _LEGACY_MONTH_KEY:
         columns += ',month_key'
         values.append(local_now().strftime('%Y-%m'))
@@ -216,7 +267,7 @@ def ensure_interface_state(con, interface):
         rx, tx = read_interface_counters(interface)
     except (OSError, ValueError):
         rx, tx = 0, 0
-    insert_state_row(con, interface, rx, tx, local_now().isoformat())
+    insert_state_row(con, interface, rx, tx, local_now().isoformat(), counter_id=read_counter_id(interface))
 
 
 def sample_once():
@@ -236,16 +287,21 @@ def sample_once():
 
         now = local_now()
         mono = time.monotonic()
+        counter_id = read_counter_id(meter.interface)
         catch_up = meter.last_rx is None
+        last_sample_at = None
         if catch_up:
             with connect() as con:
                 ensure_interface_state(con, meter.interface)
-                row = con.execute('SELECT last_rx,last_tx FROM usage_state WHERE interface=?',
+                row = con.execute('SELECT last_rx,last_tx,updated_at,counter_id FROM usage_state WHERE interface=?',
                                   (meter.interface,)).fetchone()
             meter.last_rx, meter.last_tx = int(row['last_rx']), int(row['last_tx'])
+            meter.counter_id = row['counter_id']
+            last_sample_at = row['updated_at']
 
-        drx = counter_delta(rx, meter.last_rx)
-        dtx = counter_delta(tx, meter.last_tx)
+        restarted = None not in (counter_id, meter.counter_id) and counter_id != meter.counter_id
+        drx = counter_delta(rx, meter.last_rx, restarted)
+        dtx = counter_delta(tx, meter.last_tx, restarted)
         if not catch_up and meter.last_rate_ts is not None:
             elapsed = mono - meter.last_rate_ts
             if elapsed > 0:
@@ -253,16 +309,18 @@ def sample_once():
                 meter.rate_tx = dtx / elapsed
         meter.last_rate_ts = mono
         meter.last_rx, meter.last_tx = rx, tx
+        meter.counter_id = counter_id
         meter.updated_at = now.isoformat()
         meter.dirty = True
 
         meter.pending_rx += drx
         meter.pending_tx += dtx
-        for bucket, key in ((meter.pending_daily, now.strftime('%Y-%m-%d')),
-                            (meter.pending_monthly, now.strftime('%Y-%m'))):
-            totals = bucket.setdefault(key, [0, 0])
-            totals[0] += drx
-            totals[1] += dtx
+        days = split_by_day(last_sample_at, now, drx, dtx) if catch_up else [(now.strftime('%Y-%m-%d'), drx, dtx)]
+        for date_key, day_rx, day_tx in days:
+            for bucket, key in ((meter.pending_daily, date_key), (meter.pending_monthly, date_key[:7])):
+                totals = bucket.setdefault(key, [0, 0])
+                totals[0] += day_rx
+                totals[1] += day_tx
         # Traffic from a catch-up sample happened at an unknown time while the
         # app was stopped: count it in the totals, but keep it off the speed
         # graph, where it would show as one huge spike.
@@ -281,8 +339,9 @@ def flush():
         with connect() as con:
             ensure_interface_state(con, interface)
             con.execute('''UPDATE usage_state SET last_rx=?,last_tx=?,total_rx=total_rx+?,total_tx=total_tx+?,
-                updated_at=? WHERE interface=?''',
-                (meter.last_rx, meter.last_tx, meter.pending_rx, meter.pending_tx, meter.updated_at, interface))
+                updated_at=?,counter_id=? WHERE interface=?''',
+                (meter.last_rx, meter.last_tx, meter.pending_rx, meter.pending_tx, meter.updated_at,
+                 meter.counter_id, interface))
             con.executemany('INSERT INTO usage_samples(interface,timestamp,rx_bytes,tx_bytes) VALUES(?,?,?,?)',
                             [(interface, ts, rx, tx) for ts, rx, tx in meter.pending_samples])
             con.executemany('''INSERT INTO usage_daily(interface,date_key,rx_bytes,tx_bytes) VALUES(?,?,?,?)
@@ -575,13 +634,14 @@ def reset_all():
             rx, tx = read_interface_counters(interface)
         except (OSError, ValueError) as exc:
             return error(f'Cannot read interface counters: {exc}', 503)
+        counter_id = read_counter_id(interface)
         now = local_now()
         reset_time = now.isoformat()
         with connect() as con:
             ensure_interface_state(con, interface)
             con.execute('''UPDATE usage_state SET last_rx=?,last_tx=?,total_rx=0,total_tx=0,
-                reset_rx=0,reset_tx=0,updated_at=?,reset_at=? WHERE interface=?''',
-                (rx, tx, reset_time, reset_time, interface))
+                reset_rx=0,reset_tx=0,updated_at=?,reset_at=?,counter_id=? WHERE interface=?''',
+                (rx, tx, reset_time, reset_time, counter_id, interface))
             con.execute('DELETE FROM usage_samples WHERE interface=?', (interface,))
             con.execute('DELETE FROM usage_daily WHERE interface=?', (interface,))
             con.execute('DELETE FROM usage_monthly WHERE interface=?', (interface,))
@@ -592,6 +652,7 @@ def reset_all():
         meter.clear_pending()
         meter.dirty = False
         meter.last_rx, meter.last_tx = rx, tx
+        meter.counter_id = counter_id
         meter.rate_rx = meter.rate_tx = 0.0
         meter.last_rate_ts = time.monotonic()
         meter.updated_at = reset_time

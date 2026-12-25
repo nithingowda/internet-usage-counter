@@ -281,3 +281,59 @@ def test_index_serves_static_assets(env):
     page = client.get('/').get_data(as_text=True)
     assert '/static/app.js' in page and '/static/app.css' in page
     assert client.get('/static/app.js').status_code == 200
+
+
+def restart_app(monkeypatch):
+    monkeypatch.setattr(usage_app, 'METER', usage_app.Meter('eth0'))
+
+
+def test_traffic_while_stopped_is_spread_over_the_days(env, monkeypatch):
+    sysfs, clock, client = env
+    monkeypatch.setattr(usage_app, 'boot_timestamp', lambda: 0.0)
+    clock.now = datetime(2026, 3, 30, 12, 0, tzinfo=TZ)
+    usage_app.sample_once()
+    usage_app.flush()
+
+    restart_app(monkeypatch)
+    clock.now = datetime(2026, 4, 1, 12, 0, tzinfo=TZ)  # 48 hours later
+    sysfs.set('eth0', 1000 + 4001, 500)
+    usage_app.sample_once()
+
+    march = client.get('/api/daily?month=2026-03').get_json()['days']
+    april = client.get('/api/daily?month=2026-04').get_json()['days']
+    assert [(d['date'], d['rx_bytes']) for d in march + april] == [
+        ('2026-03-30', 1000), ('2026-03-31', 2000), ('2026-04-01', 1001)]
+    months = client.get('/api/monthly').get_json()['months']
+    assert [(m['month'], m['rx_bytes']) for m in months] == [('2026-04', 1001), ('2026-03', 3000)]
+
+
+def test_reboot_while_stopped_counts_everything_since_boot(env, monkeypatch, tmp_path):
+    sysfs, clock, client = env
+    boot_id = tmp_path / 'boot_id'
+    boot_id.write_text('first\n')
+    monkeypatch.setattr(usage_app, 'BOOT_ID_PATH', str(boot_id))
+    (sysfs.root / 'eth0' / 'ifindex').write_text('2\n')
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 5000, 500)
+    usage_app.sample_once()
+    usage_app.flush()
+
+    # After the reboot the counter has already passed the saved value (5000).
+    restart_app(monkeypatch)
+    boot_id.write_text('second\n')
+    boot = datetime(2026, 4, 2, 6, 0, tzinfo=TZ)
+    monkeypatch.setattr(usage_app, 'boot_timestamp', boot.timestamp)
+    clock.now = datetime(2026, 4, 2, 12, 0, tzinfo=TZ)
+    sysfs.set('eth0', 6000, 100)
+    usage_app.sample_once()
+    status = client.get('/api/status').get_json()
+    assert (status['rx_since_reset'], status['tx_since_reset']) == (4000 + 6000, 100)
+    # None of it can have happened before the boot on 2 April.
+    april = client.get('/api/daily?month=2026-04').get_json()['days']
+    assert [(d['date'], d['rx_bytes']) for d in april] == [('2026-04-02', 6000)]
+
+    # A plain app restart afterwards does not count it again.
+    restart_app(monkeypatch)
+    usage_app.sample_once()
+    assert client.get('/api/status').get_json()['rx_since_reset'] == 10000
