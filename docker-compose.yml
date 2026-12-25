@@ -12,7 +12,7 @@ services:
       DATA_DIR: /data
       PORT: "8787"
       POLL_SECONDS: "2"
-      FLUSH_SECONDS: "30"
+      FLUSH_SECONDS: "300"
       TZ: Asia/Kolkata
     volumes:
       - internetcounterdata:/data
