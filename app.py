@@ -499,7 +499,8 @@ def usage_history():
         if state is None:
             return error('Usage database is not initialized', 500)
         start = datetime.fromisoformat(state['reset_at']).timestamp() if seconds == 0 else now - seconds
-        bucket_seconds = max(float(POLL_SECONDS), (now - start) / MAX_GRAPH_POINTS)
+        # Whole multiples of POLL_SECONDS, so every bucket holds the same number of samples.
+        bucket_seconds = float(POLL_SECONDS * max(1, math.ceil((now - start) / MAX_GRAPH_POINTS / POLL_SECONDS)))
         rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
             SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
             WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
