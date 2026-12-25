@@ -166,7 +166,8 @@ def connect():
     os.makedirs(DATA_DIR, exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.execute('PRAGMA busy_timeout=10000')
-    con.execute('PRAGMA synchronous=NORMAL')
+    # Sync each commit: with a connection held open, closing no longer does it.
+    con.execute('PRAGMA synchronous=FULL')
     con.row_factory = sqlite3.Row
     try:
         yield con
@@ -176,6 +177,21 @@ def connect():
         raise
     finally:
         con.close()
+
+
+def hold_database_open():
+    """Return an idle connection to keep open while the app runs.
+
+    When the last connection closes, SQLite copies the write-ahead log into
+    the database and deletes it. Without this, that would happen on every save
+    and dashboard request. Requests and the sampler still use their own
+    short-lived connections, so nothing is shared between threads.
+    """
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    # SQLite only opens the file on first use. fetchall() ends the read, so
+    # this connection never holds back a checkpoint.
+    con.execute('SELECT 1 FROM settings LIMIT 1').fetchall()
+    return con
 
 
 def upsert_setting(con, key, value):
@@ -673,7 +689,10 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     init_db()
-    # Write pending samples on shutdown (docker stop sends SIGTERM).
+    held_open = hold_database_open()
+    # On shutdown (docker stop sends SIGTERM), write pending samples and then
+    # close, which merges the write-ahead log. atexit runs these last to first.
+    atexit.register(held_open.close)
     atexit.register(flush)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     threading.Thread(target=sampler, name='sampler', daemon=True).start()

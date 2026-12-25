@@ -41,7 +41,7 @@ Set these in `docker-compose.yml` under `environment`:
 
 ## Data persistence
 
-SQLite data is stored in `./data/usage.sqlite3` on the Raspberry Pi and survives container rebuilds and restarts. Back up the `data` directory.
+SQLite data is stored in `./data/usage.sqlite3` on the Raspberry Pi and survives container rebuilds and restarts. Back up the whole `data` directory with the container stopped. While it runs, recent usage is in `usage.sqlite3-wal`, so a copy of `usage.sqlite3` alone can be hours out of date.
 
 The container runs as an unprivileged user (UID 1000). On start it makes `./data` owned by that user, so a folder created by an older, root-run version keeps working.
 
