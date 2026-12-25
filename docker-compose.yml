@@ -1,6 +1,7 @@
 services:
   internet-usage:
     build: .
+    image: internet-data-usage-counter:latest
     container_name: Internet-Data-Usage-Counter
     restart: unless-stopped
     # Host networking lets the container see the host's network interfaces;
@@ -18,3 +19,7 @@ services:
       # If the dashboard shows no interfaces or "cannot read counters",
       # uncomment this line:
       # - /sys/class/net:/sys/class/net:ro
+
+volumes:
+  internetcounterdata:
+    name: internetcounterdata
