@@ -52,7 +52,8 @@ The app reads Linux `/sys/class/net/<interface>/statistics/rx_bytes` and `tx_byt
 - **Reset Usage** only moves the "since reset" baseline. Daily and monthly history is kept.
 - **Reset All Data** deletes every total and all history for the selected interface.
 - Daily and monthly totals roll over by calendar date in `TZ`.
-- When the app starts again after being stopped, the traffic that passed in the meantime is added to the totals (the kernel counters kept counting). It is left off the speed graph, because when exactly it happened is unknown. If the Pi itself rebooted, the counters restarted from zero and only traffic since boot can be recovered.
+- When the app starts again after being stopped, or you switch back to an interface, the traffic that passed in the meantime is added to the totals (the kernel counters kept counting). When exactly it happened is unknown, so it is spread evenly over the days in between and left off the speed graph.
+- If the Pi itself rebooted while the app was stopped, the counters restarted from zero. Everything since boot is counted; traffic between the app stopping and the reboot cannot be recovered.
 
 ## Important limitations
 

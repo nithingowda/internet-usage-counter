@@ -23,6 +23,7 @@ const state = {
   downloadCounter: 'rx',
   uploadCounter: 'tx',
   logoData: '',
+  savedAppearance: null,
   pollSeconds: Number(document.querySelector('main').dataset.pollSeconds) || 2,
   pollTimers: [],
 };
@@ -280,10 +281,18 @@ async function loadSettings() {
     state.uploadCounter = settings.upload_counter || 'tx';
     $('downloadCounter').value = state.downloadCounter;
     $('uploadCounter').value = state.uploadCounter;
-    fillAppearance(settings.appearance || {});
+    state.savedAppearance = settings.appearance || {};
+    fillAppearance(state.savedAppearance);
   } catch (e) {
     console.error(e);
   }
+}
+
+/** Close without saving: put back the saved colours, title alignment and logo. */
+function closeSettings() {
+  $('settingsPanel').classList.remove('open');
+  $('logoUpload').value = '';
+  if (state.savedAppearance) fillAppearance(state.savedAppearance);
 }
 
 async function saveSettings() {
@@ -302,6 +311,7 @@ async function saveSettings() {
     $('activeInterface').textContent = saved.interface;
     state.downloadCounter = saved.download_counter;
     state.uploadCounter = saved.upload_counter;
+    state.savedAppearance = saved.appearance;
     applyAppearance(saved.appearance);
     $('settingsPanel').classList.remove('open');
     await refreshAll();
@@ -508,10 +518,11 @@ window.addEventListener('resize', drawSpeedGraph);
 
 $('settingsToggle').addEventListener('click', () => {
   const panel = $('settingsPanel');
-  panel.classList.toggle('open');
-  if (panel.classList.contains('open')) loadSettings();
+  if (panel.classList.contains('open')) { closeSettings(); return; }
+  panel.classList.add('open');
+  loadSettings();
 });
-$('cancelSettings').addEventListener('click', () => $('settingsPanel').classList.remove('open'));
+$('cancelSettings').addEventListener('click', closeSettings);
 $('saveSettings').addEventListener('click', saveSettings);
 
 ['primaryColor', 'accentColor', 'backgroundColor', 'cardColor', 'textColor', 'titleAlignment']
