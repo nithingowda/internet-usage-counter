@@ -337,3 +337,24 @@ def test_reboot_while_stopped_counts_everything_since_boot(env, monkeypatch, tmp
     restart_app(monkeypatch)
     usage_app.sample_once()
     assert client.get('/api/status').get_json()['rx_since_reset'] == 10000
+
+
+def test_held_connection_keeps_wal_between_saves(env):
+    sysfs, clock, client = env
+    wal = usage_app.DB_PATH + '-wal'
+    held = usage_app.hold_database_open()
+    try:
+        usage_app.sample_once()
+        sysfs.set('eth0', 5000, 900)
+        usage_app.sample_once()
+        usage_app.flush()
+        assert client.get('/api/status').status_code == 200
+        assert os.path.getsize(wal) > 0
+        # An idle held connection must not block checkpoints, or the log grows forever.
+        with usage_app.connect() as con:
+            busy, log_pages, copied = con.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+        assert busy == 0
+    finally:
+        held.close()
+    assert not os.path.exists(wal)
+    assert db_rows('SELECT total_rx FROM usage_state')[0]['total_rx'] == 4000
