@@ -574,25 +574,23 @@ def usage_history():
             FROM usage_state WHERE interface=?''', (interface,)).fetchone()
         if state is None:
             return error('Usage database is not initialized', 500)
-        start = datetime.fromisoformat(state['reset_at']).timestamp() if seconds == 0 else now - seconds
+        if seconds == 0:
+            # The cumulative counters give these totals, including traffic
+            # recorded while the app was stopped. The dashboard shows no graph
+            # for them, so don't read what could be seven days of samples.
+            return jsonify({'interface': interface, 'end': now, 'samples': [],
+                            'start': datetime.fromisoformat(state['reset_at']).timestamp(),
+                            'rx_bytes': max(0, int(state['total_rx']) - int(state['reset_rx'])),
+                            'tx_bytes': max(0, int(state['total_tx']) - int(state['reset_tx']))})
+        start = now - seconds
         # Whole multiples of POLL_SECONDS, so every bucket holds the same number of samples.
         bucket_seconds = float(POLL_SECONDS * max(1, math.ceil((now - start) / MAX_GRAPH_POINTS / POLL_SECONDS)))
-        # The dashboard shows since-reset totals without a graph, so skip reading
-        # what could be seven days of samples.
-        rows = []
-        if seconds != 0:
-            rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
-                SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
-                WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
-                (start, bucket_seconds, interface, start)).fetchall()
-    if seconds == 0:
-        # Since-reset totals come from the cumulative counters, which also
-        # include traffic recorded while the app was stopped.
-        rx_bytes = max(0, int(state['total_rx']) - int(state['reset_rx']))
-        tx_bytes = max(0, int(state['total_tx']) - int(state['reset_tx']))
-    else:
-        rx_bytes = sum(int(r['rx_bytes']) for r in rows)
-        tx_bytes = sum(int(r['tx_bytes']) for r in rows)
+        rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
+            SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
+            WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
+            (start, bucket_seconds, interface, start)).fetchall()
+    rx_bytes = sum(int(r['rx_bytes']) for r in rows)
+    tx_bytes = sum(int(r['tx_bytes']) for r in rows)
     samples = [{'time': min(now, start + (int(r['bucket']) + 1) * bucket_seconds),
                 'rx': int(r['rx_bytes']) / bucket_seconds,
                 'tx': int(r['tx_bytes']) / bucket_seconds} for r in rows]
