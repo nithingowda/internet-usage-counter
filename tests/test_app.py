@@ -166,7 +166,9 @@ def test_usage_history_buckets(env):
     # Long ranges are aggregated into at most ~800 points.
     day = client.get('/api/usage?seconds=86400').get_json()
     assert day['bucket_seconds'] == pytest.approx(86400 / usage_app.MAX_GRAPH_POINTS)
-    assert sum(s['rx'] * day['bucket_seconds'] for s in day['samples']) == pytest.approx(20000)
+    assert day['rx_bytes'] == 20000
+    # A point only partly filled with samples still shows the real speed.
+    assert all(s['rx'] == pytest.approx(1000) for s in day['samples'])
 
     assert client.get('/api/usage?seconds=7').status_code == 400
 
@@ -195,6 +197,55 @@ def test_since_reset_totals_do_not_read_samples(env, monkeypatch):
     assert data['samples'] == []
     assert queries
     assert not [q for q in queries if q.lstrip().startswith('SELECT') and 'usage_samples' in q]
+
+
+def test_peak_is_the_fastest_sample_not_the_highest_average(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    rx = 1000
+    for step in range(100):
+        clock.advance(seconds=2)
+        rx += 20_000_000 if step == 50 else 2000
+        sysfs.set('eth0', rx, 500)
+        usage_app.sample_once()
+
+    day = client.get('/api/usage?seconds=86400').get_json()
+    assert max(s['peak_rx'] for s in day['samples']) == pytest.approx(10_000_000)
+    assert max(s['rx'] for s in day['samples']) < 1_000_000
+    assert day['average_rx'] == pytest.approx((20_000_000 + 99 * 2000) / 200)
+    assert day['average_tx'] == 0
+
+
+def test_traffic_after_a_pause_is_not_shown_as_a_speed(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 3000, 500)
+    usage_app.sample_once()
+    # Counters unreadable for 10 minutes: the next sample holds all that traffic.
+    clock.advance(minutes=10)
+    sysfs.set('eth0', 60_003_000, 500)
+    usage_app.sample_once()
+    clock.advance(seconds=2)
+    sysfs.set('eth0', 60_005_000, 500)
+    usage_app.sample_once()
+
+    for seconds in (300, 3600):  # the pause starts before, and inside, the range
+        data = client.get(f'/api/usage?seconds={seconds}').get_json()
+        assert data['rx_bytes'] >= 60_000_000
+        assert max(s['peak_rx'] for s in data['samples']) == pytest.approx(1000)
+        assert data['average_rx'] == pytest.approx(1000)
+
+
+def test_late_sample_uses_the_time_it_really_covers(env):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    for seconds, rx in ((2, 3000), (6, 9000), (2, 11000)):
+        clock.advance(seconds=seconds)
+        sysfs.set('eth0', rx, 500)
+        usage_app.sample_once()
+    data = client.get('/api/usage?seconds=300').get_json()
+    assert [s['rx'] for s in data['samples']] == pytest.approx([1000, 1000, 1000])
 
 
 def test_writes_require_json_and_same_origin(env):

@@ -151,6 +151,31 @@ select, input {
 .chart-head h2 { font-size: 17px; margin: 0; }
 .chart-wrap { height: 300px; position: relative; width: 100%; }
 .chart-wrap canvas { display: block; width: 100%; height: 100%; }
+.chart-wrap canvas { cursor: crosshair; touch-action: pan-y; }
+.chart-wrap canvas:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 4px; }
+.chart-tooltip {
+  position: absolute;
+  top: 16px;
+  left: 0;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.chart-tooltip .muted { color: var(--muted); }
+.chart-stats {
+  display: flex;
+  gap: 6px 24px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 10px;
+}
+.chart-stats b { color: var(--text); font-weight: 650; }
 .chart-legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 8px; }
 .chart-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
 .primary-dot { background: var(--green); }

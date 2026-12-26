@@ -33,6 +33,8 @@ SAMPLE_RETENTION_SECONDS = 7 * 86400
 CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
 USAGE_RANGES = (0, 60, 180, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400)
 MAX_GRAPH_POINTS = 800
+# After a longer pause than this between two samples, the speed is unknown.
+MAX_SAMPLE_GAP_SECONDS = max(30, 3 * POLL_SECONDS)
 
 LOCK = threading.RLock()
 DISPLAY_NAME = os.environ.get('DISPLAY_NAME', 'Internet Usage')
@@ -558,6 +560,53 @@ def status():
                     'poll_seconds': POLL_SECONDS, 'counter_error': counter_error})
 
 
+def speed_history(con, interface, start, bucket_seconds):
+    """Group the samples since `start` into graph points and total their bytes.
+
+    Each sample's speed is its bytes divided by the time since the sample
+    before it. The first sample after a pause counts in the totals but not in
+    the speeds, because the time its traffic took is unknown.
+    """
+    row = con.execute('SELECT MAX(timestamp) AS previous FROM usage_samples WHERE interface=? AND timestamp<?',
+                      (interface, start)).fetchone()
+    previous = row['previous']
+    points = []
+    bucket = None
+    rx_bytes = tx_bytes = 0
+    timed_rx = timed_tx = timed_seconds = 0
+    for timestamp, rx, tx in con.execute('''SELECT timestamp,rx_bytes,tx_bytes FROM usage_samples
+            WHERE interface=? AND timestamp>=? ORDER BY timestamp''', (interface, start)):
+        rx_bytes += rx
+        tx_bytes += tx
+        gap = POLL_SECONDS if previous is None else timestamp - previous
+        previous = timestamp
+        if gap > MAX_SAMPLE_GAP_SECONDS:
+            continue
+        # Two readings almost at once would turn a few packets into a huge speed.
+        gap = max(gap, 0.5)
+        timed_rx += rx
+        timed_tx += tx
+        timed_seconds += gap
+        index = int((timestamp - start) / bucket_seconds)
+        if index != bucket:
+            bucket = index
+            point = {'time': start + (index + 1) * bucket_seconds, 'rx': 0, 'tx': 0,
+                     'peak_rx': 0, 'peak_tx': 0, 'seconds': 0}
+            points.append(point)
+        point['rx'] += rx
+        point['tx'] += tx
+        point['seconds'] += gap
+        point['peak_rx'] = max(point['peak_rx'], rx / gap)
+        point['peak_tx'] = max(point['peak_tx'], tx / gap)
+    for point in points:
+        seconds = point.pop('seconds')
+        point['rx'] /= seconds
+        point['tx'] /= seconds
+    return {'rx_bytes': rx_bytes, 'tx_bytes': tx_bytes, 'samples': points,
+            'average_rx': timed_rx / timed_seconds if timed_seconds else 0,
+            'average_tx': timed_tx / timed_seconds if timed_seconds else 0}
+
+
 @APP.get('/api/usage')
 def usage_history():
     try:
@@ -585,17 +634,10 @@ def usage_history():
         start = now - seconds
         # Whole multiples of POLL_SECONDS, so every bucket holds the same number of samples.
         bucket_seconds = float(POLL_SECONDS * max(1, math.ceil((now - start) / MAX_GRAPH_POINTS / POLL_SECONDS)))
-        rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
-            SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
-            WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
-            (start, bucket_seconds, interface, start)).fetchall()
-    rx_bytes = sum(int(r['rx_bytes']) for r in rows)
-    tx_bytes = sum(int(r['tx_bytes']) for r in rows)
-    samples = [{'time': min(now, start + (int(r['bucket']) + 1) * bucket_seconds),
-                'rx': int(r['rx_bytes']) / bucket_seconds,
-                'tx': int(r['tx_bytes']) / bucket_seconds} for r in rows]
-    return jsonify({'interface': interface, 'start': start, 'end': now, 'bucket_seconds': bucket_seconds,
-                    'rx_bytes': rx_bytes, 'tx_bytes': tx_bytes, 'samples': samples})
+        history = speed_history(con, interface, start, bucket_seconds)
+    for point in history['samples']:
+        point['time'] = min(now, point['time'])
+    return jsonify({'interface': interface, 'start': start, 'end': now, 'bucket_seconds': bucket_seconds, **history})
 
 
 @APP.get('/api/daily')
