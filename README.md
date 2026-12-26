@@ -41,9 +41,26 @@ Set these in `docker-compose.yml` under `environment`:
 
 ## Data persistence
 
-SQLite data is stored in `./data/usage.sqlite3` on the Raspberry Pi and survives container rebuilds and restarts. Back up the whole `data` directory with the container stopped. While it runs, recent usage is in `usage.sqlite3-wal`, so a copy of `usage.sqlite3` alone can be hours out of date.
+SQLite data is stored as `usage.sqlite3` in the Docker volume `internetcounterdata`, mounted at `/data` in the container. It survives container rebuilds, restarts and `docker compose down`. `docker compose down -v` deletes the volume and all usage history.
 
-The container runs as an unprivileged user (UID 1000). On start it makes `./data` owned by that user, so a folder created by an older, root-run version keeps working.
+To back it up, stop the container first. While it runs, recent usage is in `usage.sqlite3-wal`, so a copy of `usage.sqlite3` alone can be hours out of date. If another container also uses this volume, stop that one too.
+
+```bash
+docker compose stop
+docker run --rm --entrypoint tar -v internetcounterdata:/data:ro internet-data-usage-counter:latest -C /data -cz . > internetcounterdata-backup.tar.gz
+docker compose start
+tar -tzf internetcounterdata-backup.tar.gz   # must list ./usage.sqlite3
+```
+
+To restore, which replaces the current data:
+
+```bash
+docker compose stop
+docker run --rm -i --entrypoint sh -v internetcounterdata:/data internet-data-usage-counter:latest -c 'rm -f /data/usage.sqlite3* && tar -C /data -xz' < internetcounterdata-backup.tar.gz
+docker compose start
+```
+
+The container runs as an unprivileged user (UID 1000). On start it makes `/data` owned by that user, so data created by an older, root-run version keeps working.
 
 ## How counters work
 

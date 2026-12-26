@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -168,6 +169,32 @@ def test_usage_history_buckets(env):
     assert sum(s['rx'] * day['bucket_seconds'] for s in day['samples']) == pytest.approx(20000)
 
     assert client.get('/api/usage?seconds=7').status_code == 400
+
+
+def test_since_reset_totals_do_not_read_samples(env, monkeypatch):
+    sysfs, clock, client = env
+    usage_app.sample_once()
+    for i in range(1, 6):
+        clock.advance(seconds=2)
+        sysfs.set('eth0', 1000 + i * 2000, 500 + i * 100)
+        usage_app.sample_once()
+
+    queries = []
+    real_connect = usage_app.connect
+
+    @contextmanager
+    def traced_connect():
+        with real_connect() as con:
+            con.set_trace_callback(queries.append)
+            yield con
+
+    monkeypatch.setattr(usage_app, 'connect', traced_connect)
+    data = client.get('/api/usage?seconds=0').get_json()
+    # Unsaved traffic is included, and the graph samples are never read.
+    assert (data['rx_bytes'], data['tx_bytes']) == (10000, 500)
+    assert data['samples'] == []
+    assert queries
+    assert not [q for q in queries if q.lstrip().startswith('SELECT') and 'usage_samples' in q]
 
 
 def test_writes_require_json_and_same_origin(env):

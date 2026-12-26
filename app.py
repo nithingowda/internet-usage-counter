@@ -577,10 +577,14 @@ def usage_history():
         start = datetime.fromisoformat(state['reset_at']).timestamp() if seconds == 0 else now - seconds
         # Whole multiples of POLL_SECONDS, so every bucket holds the same number of samples.
         bucket_seconds = float(POLL_SECONDS * max(1, math.ceil((now - start) / MAX_GRAPH_POINTS / POLL_SECONDS)))
-        rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
-            SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
-            WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
-            (start, bucket_seconds, interface, start)).fetchall()
+        # The dashboard shows since-reset totals without a graph, so skip reading
+        # what could be seven days of samples.
+        rows = []
+        if seconds != 0:
+            rows = con.execute('''SELECT CAST((timestamp-?)/? AS INTEGER) AS bucket,
+                SUM(rx_bytes) AS rx_bytes,SUM(tx_bytes) AS tx_bytes FROM usage_samples
+                WHERE interface=? AND timestamp>=? GROUP BY bucket ORDER BY bucket''',
+                (start, bucket_seconds, interface, start)).fetchall()
     if seconds == 0:
         # Since-reset totals come from the cumulative counters, which also
         # include traffic recorded while the app was stopped.
