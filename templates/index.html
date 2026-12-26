@@ -99,11 +99,18 @@
         </select>
       </div>
     </div>
-    <div class="chart-wrap"><canvas id="speedGraph"></canvas></div>
+    <div class="chart-wrap">
+      <canvas id="speedGraph" tabindex="0" role="img" aria-label="Speed history graph. Use the left and right arrow keys to read each point."></canvas>
+      <div class="chart-tooltip" id="graphTooltip" aria-live="polite" hidden></div>
+    </div>
     <div class="chart-legend">
       <span><i class="chart-dot primary-dot"></i>Download</span>
       <span><i class="chart-dot accent-dot"></i>Upload</span>
       <span id="graphCaption">Last 5 minutes · stored history</span>
+    </div>
+    <div class="chart-stats">
+      <div><i class="chart-dot primary-dot"></i>Download peak <b id="downPeak">—</b> <span id="downPeakTime"></span> · average <b id="downRangeAverage">—</b></div>
+      <div><i class="chart-dot accent-dot"></i>Upload peak <b id="upPeak">—</b> <span id="upPeakTime"></span> · average <b id="upRangeAverage">—</b></div>
     </div>
 
     <div class="chart-head spaced">

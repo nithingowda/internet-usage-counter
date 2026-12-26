@@ -14,7 +14,8 @@ const APPEARANCE_DEFAULTS = {
 const LOGO_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'];
 
 const state = {
-  graph: { samples: [], start: 0, end: 0, bucketSeconds: 2 },
+  graph: { samples: [], start: 0, end: 0, bucketSeconds: 2, average: null },
+  graphCursor: null, // time of the point being read, in seconds
   graphUnit: 'Mbps',
   graphStyle: 'area',
   graphScale: 'auto',
@@ -96,6 +97,125 @@ function postJson(url, body = {}) {
 
 /* ---------- Speed graph ---------- */
 
+const GRAPH_PAD = { left: 52, right: 12, top: 12, bottom: 25 };
+const TICK_MINUTES = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720];
+
+const fmtSpeed = bps => state.graphUnit === 'Mbps' ? fmtMbps(bps) : fmtMBps(bps);
+const fmtClock = seconds => new Date(seconds * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+
+/** Longest time between two points that still counts as continuous measuring. */
+const graphGapLimit = () => Math.max(state.graph.bucketSeconds * 2.5, state.pollSeconds * 3);
+
+/** Round clock times inside the graph, at most `maxTicks` of them. */
+function clockTicks(start, end, maxTicks) {
+  const minutes = TICK_MINUTES.find(m => (end - start) / (m * 60) <= maxTicks) || 1440;
+  const step = minutes * 60;
+  // Count from local midnight, so 3-hour ticks land on 3:00, 6:00 and so on.
+  const offset = new Date(end * 1000).getTimezoneOffset() * 60;
+  const ticks = [];
+  for (let t = Math.ceil((start - offset) / step) * step + offset; t <= end; t += step) ticks.push(t);
+  return ticks;
+}
+
+function tickLabel(seconds) {
+  const date = new Date(seconds * 1000);
+  return date.getHours() === 0 && date.getMinutes() === 0
+    ? date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+    : fmtClock(seconds);
+}
+
+/** The time a point covers, with the date when it is not today. */
+function pointTimeLabel(point) {
+  const from = new Date((point.time - state.graph.bucketSeconds) * 1000);
+  const to = new Date(point.time * 1000);
+  const options = { hour: 'numeric', minute: '2-digit', second: '2-digit' };
+  if (from.toDateString() !== new Date().toDateString()) Object.assign(options, { day: 'numeric', month: 'short' });
+  const format = new Intl.DateTimeFormat(undefined, options);
+  return state.graph.bucketSeconds > state.pollSeconds ? format.formatRange(from, to) : format.format(to);
+}
+
+function nearestPoint(time) {
+  let nearest = null;
+  for (const p of state.graph.samples) {
+    if (!nearest || Math.abs(p.time - time) < Math.abs(nearest.time - time)) nearest = p;
+  }
+  return nearest;
+}
+
+function setGraphCursor(time) {
+  if (time === state.graphCursor) return;
+  state.graphCursor = time;
+  drawSpeedGraph();
+}
+
+/** Read the graph at a pointer position. */
+function pointAtGraph(event) {
+  const rect = $('speedGraph').getBoundingClientRect();
+  const { start, end } = state.graph;
+  const fraction = (event.clientX - rect.left - GRAPH_PAD.left) / (rect.width - GRAPH_PAD.left - GRAPH_PAD.right);
+  const time = start + Math.min(1, Math.max(0, fraction)) * (end - start);
+  const point = nearestPoint(time);
+  // Over a gap there is nothing to read.
+  setGraphCursor(point && Math.abs(point.time - time) <= graphGapLimit() ? point.time : null);
+}
+
+function moveGraphCursor(event) {
+  const { samples } = state.graph;
+  if (event.key === 'Escape') { setGraphCursor(null); return; }
+  if (!samples.length || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const last = samples.length - 1;
+  let index = state.graphCursor === null ? last : samples.indexOf(nearestPoint(state.graphCursor));
+  if (event.key === 'Home') index = 0;
+  else if (event.key === 'End') index = last;
+  else if (state.graphCursor !== null) index += event.key === 'ArrowLeft' ? -1 : 1;
+  setGraphCursor(samples[Math.min(last, Math.max(0, index))].time);
+}
+
+function showGraphTooltip(point, x, width) {
+  const tooltip = $('graphTooltip');
+  tooltip.hidden = !point;
+  if (!point) return;
+  const line = (dot, name, average, peak) => {
+    const div = document.createElement('div');
+    if (dot) {
+      const i = document.createElement('i');
+      i.className = `chart-dot ${dot}`;
+      div.append(i);
+    }
+    const value = document.createElement('b');
+    value.textContent = average;
+    const detail = document.createElement('span');
+    detail.className = 'muted';
+    detail.textContent = ` ${name}${peak}`;
+    div.append(value, detail);
+    return div;
+  };
+  // A point covering several samples is their average, so show its peak too.
+  const averaged = state.graph.bucketSeconds > state.pollSeconds;
+  const peak = bps => averaged ? ` · peak ${fmtSpeed(bps)}` : '';
+  tooltip.replaceChildren(
+    line('', '', pointTimeLabel(point), ''),
+    line('primary-dot', 'download', fmtSpeed(point.download), peak(point.peakDownload)),
+    line('accent-dot', 'upload', fmtSpeed(point.upload), peak(point.peakUpload)));
+  // Beside the point, on whichever side has room.
+  const left = x + 12 + tooltip.offsetWidth <= width ? x + 12 : x - 12 - tooltip.offsetWidth;
+  tooltip.style.left = Math.max(0, Math.min(left, width - tooltip.offsetWidth)) + 'px';
+}
+
+/** Peak and average speed for the range on the graph. */
+function showGraphStats() {
+  const { samples, average } = state.graph;
+  const show = (prefix, peakKey, averageKey) => {
+    const top = samples.reduce((best, p) => !best || p[peakKey] > best[peakKey] ? p : best, null);
+    $(prefix + 'Peak').textContent = top ? fmtSpeed(top[peakKey]) : '—';
+    $(prefix + 'PeakTime').textContent = top && top[peakKey] > 0 ? 'at ' + fmtClock(top.time) : '';
+    $(prefix + 'RangeAverage').textContent = top ? fmtSpeed(average[averageKey]) : '—';
+  };
+  show('down', 'peakDownload', 'download');
+  show('up', 'peakUpload', 'upload');
+}
+
 function drawSpeedGraph() {
   const canvas = $('speedGraph');
   const rect = canvas.getBoundingClientRect();
@@ -107,11 +227,11 @@ function drawSpeedGraph() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const w = rect.width, h = rect.height;
-  const pad = { left: 52, right: 12, top: 12, bottom: 25 };
+  const pad = GRAPH_PAD;
   const plotW = w - pad.left - pad.right, plotH = h - pad.top - pad.bottom;
   ctx.clearRect(0, 0, w, h);
 
-  const { samples, start, end, bucketSeconds } = state.graph;
+  const { samples, start, end } = state.graph;
   const span = Math.max(1, end - start);
   const convert = v => state.graphUnit === 'Mbps' ? v * 8 / 1e6 : v / 1e6;
   const peak = samples.reduce((m, p) => Math.max(m, convert(p.download), convert(p.upload)), 0);
@@ -137,7 +257,7 @@ function drawSpeedGraph() {
   // show as gaps instead of being squeezed out of the x-axis.
   const xFor = t => pad.left + Math.min(1, Math.max(0, (t - start) / span)) * plotW;
   const yFor = v => pad.top + plotH - Math.min(1, convert(v) / maxValue) * plotH;
-  const gapLimit = Math.max(bucketSeconds * 2.5, state.pollSeconds * 3);
+  const gapLimit = graphGapLimit();
   const segments = [];
   let current = [];
   for (const p of samples) {
@@ -183,14 +303,52 @@ function drawSpeedGraph() {
   }
 
   const css = getComputedStyle(document.documentElement);
-  drawSeries('download', css.getPropertyValue('--green').trim() || '#34d399');
-  drawSeries('upload', css.getPropertyValue('--blue').trim() || '#60a5fa');
+  const colors = {
+    download: css.getPropertyValue('--green').trim() || '#34d399',
+    upload: css.getPropertyValue('--blue').trim() || '#60a5fa',
+  };
+  drawSeries('download', colors.download);
+  drawSeries('upload', colors.upload);
 
-  ctx.fillStyle = '#94a3b8';
-  ctx.fillText(describeDuration(state.rangeSeconds) + ' ago', pad.left, h - 6);
-  const midLabel = describeDuration(state.rangeSeconds / 2) + ' ago';
-  ctx.fillText(midLabel, pad.left + plotW / 2 - ctx.measureText(midLabel).width / 2, h - 6);
-  ctx.fillText('Now', w - pad.right - ctx.measureText('Now').width, h - 6);
+  // Clock times, with a short mark on the axis for each
+  if (end > start) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1;
+    for (const t of clockTicks(start, end, Math.max(2, Math.floor(plotW / 60)))) {
+      const x = xFor(t);
+      const label = tickLabel(t);
+      const labelW = ctx.measureText(label).width;
+      ctx.beginPath();
+      ctx.moveTo(x, pad.top + plotH);
+      ctx.lineTo(x, pad.top + plotH + 5);
+      ctx.stroke();
+      ctx.fillText(label, Math.min(w - labelW, Math.max(0, x - labelW / 2)), h - 6);
+    }
+  }
+
+  // The point being read
+  const point = state.graphCursor === null ? null : nearestPoint(state.graphCursor);
+  const cursor = point && Math.abs(point.time - state.graphCursor) <= gapLimit ? point : null;
+  if (cursor) {
+    const x = xFor(cursor.time);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, pad.top + plotH);
+    ctx.stroke();
+    for (const key of ['download', 'upload']) {
+      ctx.beginPath();
+      ctx.arc(x, yFor(cursor[key]), 4, 0, Math.PI * 2);
+      ctx.fillStyle = colors[key];
+      ctx.fill();
+      ctx.strokeStyle = css.getPropertyValue('--card').trim();
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+  showGraphTooltip(cursor, cursor ? xFor(cursor.time) : 0, w);
 }
 
 /* ---------- Appearance ---------- */
@@ -374,8 +532,13 @@ async function refreshHistory() {
       start: d.start,
       end: d.end,
       bucketSeconds: d.bucket_seconds,
-      samples: d.samples.map(p => ({ time: p.time, ...directional(p.rx, p.tx) })),
+      average: directional(d.average_rx, d.average_tx),
+      samples: d.samples.map(p => {
+        const peak = directional(p.peak_rx, p.peak_tx);
+        return { time: p.time, ...directional(p.rx, p.tx), peakDownload: peak.download, peakUpload: peak.upload };
+      }),
     };
+    showGraphStats();
     drawSpeedGraph();
   } catch (e) {
     console.error(e);
@@ -490,9 +653,10 @@ function stopPolling() {
 
 /* ---------- Event wiring ---------- */
 
-$('chartUnit').addEventListener('change', e => { state.graphUnit = e.target.value; drawSpeedGraph(); });
+$('chartUnit').addEventListener('change', e => { state.graphUnit = e.target.value; showGraphStats(); drawSpeedGraph(); });
 $('chartRange').addEventListener('change', e => {
   state.rangeSeconds = Number(e.target.value);
+  setGraphCursor(null);
   // Show the same period in the Data usage section and the usage cards.
   state.usageSeconds = state.rangeSeconds;
   $('usageRange').value = String(state.rangeSeconds);
@@ -515,6 +679,15 @@ $('uploadCounter').addEventListener('change', e => {
 $('chartStyle').addEventListener('change', e => { state.graphStyle = e.target.value; saveGraphPreferences(); drawSpeedGraph(); });
 $('chartScale').addEventListener('change', e => { state.graphScale = e.target.value; saveGraphPreferences(); drawSpeedGraph(); });
 window.addEventListener('resize', drawSpeedGraph);
+
+const speedGraph = $('speedGraph');
+speedGraph.addEventListener('pointermove', pointAtGraph);
+speedGraph.addEventListener('pointerdown', pointAtGraph);
+// After a tap the reading stays until the next tap elsewhere.
+speedGraph.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') setGraphCursor(null); });
+document.addEventListener('pointerdown', e => { if (e.target !== speedGraph) setGraphCursor(null); });
+speedGraph.addEventListener('keydown', moveGraphCursor);
+speedGraph.addEventListener('blur', () => setGraphCursor(null));
 
 $('settingsToggle').addEventListener('click', () => {
   const panel = $('settingsPanel');

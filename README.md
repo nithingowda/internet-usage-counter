@@ -81,7 +81,8 @@ The app reads Linux `/sys/class/net/<interface>/statistics/rx_bytes` and `tx_byt
 ## Dashboard
 
 - **Speed cards** show live and average speed in both Mbps (bytes/s × 8 ÷ 1,000,000) and MB/s (bytes/s ÷ 1,000,000).
-- **Speed history graph**: 5 minutes to 24 hours, in Mbps or MB/s, line or filled area, auto or fixed scale. Points are placed by time, so periods when the app was stopped show as gaps. Seven days of samples are kept, aggregated to about 800 points per view.
+- **Speed history graph**: 5 minutes to 24 hours, in Mbps or MB/s, line or filled area, auto or fixed scale. Points are placed by time, so periods when the app was stopped show as gaps. Seven days of samples are kept, aggregated to about 800 points per view. Hover, tap or use the arrow keys to read the exact speeds at a point. From the 30-minute range up, each point is an average over several samples, so its peak is shown too.
+- **Peak and average speed** below the graph cover the selected range. The peak is the fastest single sample (`POLL_SECONDS` apart), not the highest averaged point. The average leaves out time when the app was not measuring.
 - **Data usage**: totals since reset or over the last 1 minute to 24 hours. Since-reset totals come from the cumulative counters, so they are not limited by the seven-day sample retention.
 - **Daily usage** for any month (kept for about 400 days) and **monthly usage** for the last 12 months (kept for 5 years).
 
